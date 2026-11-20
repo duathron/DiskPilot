@@ -325,7 +325,12 @@ test('pin: a newer scan cancels the older one; cancel is by id', { skip: SKIP_RE
   const b = l.call('fs:scan', s, root, 'B');
   assert.deepEqual(await a, { ok: false, cancelled: true });
   l.call('fs:cancelScan', s, 'B'); // A's end must not have cleared B as the current scan
-  assert.deepEqual(await b, { ok: false, cancelled: true });
+  const rb = await b; // a user cancel keeps the partial result
+  assert.equal(rb.ok, true);
+  assert.equal(rb.partial, true);
+  assert.ok(rb.nodeCount >= 1);
+  assert.ok(rb.chunkCount >= 1);
+  assert.equal((await l.call('fs:scanChunk', s, 'B', 0)).ok, true);
   const s2 = l.makeSender(2);
   const c = l.call('fs:scan', s2, root, 'C');
   l.call('fs:cancelScan', s2, 'not-C');
@@ -333,7 +338,12 @@ test('pin: a newer scan cancels the older one; cancel is by id', { skip: SKIP_RE
   const s3 = l.makeSender(3);
   const d = l.call('fs:scan', s3, root, 'D');
   l.call('fs:cancelScan', s3, 'D');
-  assert.deepEqual(await d, { ok: false, cancelled: true });
+  const rd = await d; // a user cancel keeps the partial result
+  assert.equal(rd.ok, true);
+  assert.equal(rd.partial, true);
+  assert.ok(rd.nodeCount >= 1);
+  assert.ok(rd.chunkCount >= 1);
+  assert.equal((await l.call('fs:scanChunk', s3, 'D', 0)).ok, true);
 });
 
 test('pin: a destroyed window drops the result; a throwing window gives an error reply', { skip: SKIP_REASON }, async () => {

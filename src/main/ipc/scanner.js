@@ -132,13 +132,15 @@ module.exports = function registerScannerIpc() {
     try {
       const seenInodes = new Set();
       const data = await scanNode(dirPath, event.sender, scanId, scan.ctrl, seenInodes);
-      // Keep the result only if this scan is still the window's current one and the window lives.
-      const current = !scan.ctrl.cancelled && !event.sender.isDestroyed();
+      // A user cancel keeps the partial tree; superseded and window cancels discard it.
+      const keep = (!scan.ctrl.cancelled || scan.ctrl.reason === 'user') && !event.sender.isDestroyed();
       if (st.scan === scan) st.scan = null;
-      if (!data || !current) return { ok: false, cancelled: true };
+      if (!data || !keep) return { ok: false, cancelled: true };
+      const partial = data.incomplete === true;
+      if (partial) data.partial = true;
       const flat = flattenTree(data);
       st.transfer = { id: scanId, flat };
-      return { ok: true, scanId, nodeCount: flat.nodes.length, chunkCount: chunkCount(flat.nodes.length) };
+      return { ok: true, scanId, partial, nodeCount: flat.nodes.length, chunkCount: chunkCount(flat.nodes.length) };
     } catch (err) {
       if (st.scan === scan) st.scan = null;
       return { ok: false, error: err.message };
@@ -162,7 +164,6 @@ module.exports = function registerScannerIpc() {
     const st = existingState(event.sender);
     if (!st) return;
     if (st.scan && st.scan.id === scanId) cancelScanCtrl(st.scan.ctrl, 'user');
-    if (st.transfer && st.transfer.id === scanId) st.transfer = null;
   });
 };
 

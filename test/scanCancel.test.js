@@ -232,3 +232,119 @@ test('fs:cancelScan: marks the running scan with reason user', async () => {
   assert.equal(ctrl.reason, 'user');
   await p;
 });
+
+// ── Task 3: fs:scan keeps a user-cancelled result ───────────────────────────
+const { rebuildTree } = require('../src/main/treeTransfer');
+const { buildFixtureTree, cleanupFixtureTree } = require('./fixtures/buildTree');
+
+async function pullAll(sender, res) {
+  const chunks = [];
+  for (let i = 0; i < res.chunkCount; i++) {
+    const part = await call('fs:scanChunk', sender, res.scanId, i);
+    assert.equal(part.ok, true);
+    chunks.push(part);
+  }
+  return chunks;
+}
+function countNodes(n) {
+  return 1 + (Array.isArray(n.children) ? n.children.reduce((s, c) => s + countNodes(c), 0) : 0);
+}
+function cutScan(S, id, n, action) {
+  const ctrl = existingState(S).scan.ctrl;
+  h.cutAtVisit(ctrl, n, action);
+}
+
+test('fs:scan: a user cancel mid-scan keeps the partial tree and replies partial:true', async () => {
+  const S = h.makeSender(21);
+  const p = call('fs:scan', S, twoDirs(), 'pa');
+  cutScan(S, 'pa', 4, () => call('fs:cancelScan', S, 'pa'));
+  const res = await p;
+  assert.equal(res.ok, true);
+  assert.equal(res.partial, true);
+  const tree = rebuildTree(await pullAll(S, res));
+  assert.equal(tree.partial, true);
+  assert.equal(tree.incomplete, true);
+  assert.equal(countNodes(tree), res.nodeCount);
+  assert.equal(existingState(S).transfer.id, 'pa');
+  assert.equal(existingState(S).scan, null);
+  await call('fs:releaseScan', S, 'pa');
+  assert.equal(existingState(S).transfer, null);
+});
+
+test('fs:scan: a finished scan replies partial:false and carries no marks', async () => {
+  const S = h.makeSender(22);
+  const res = await call('fs:scan', S, makeFixture(), 'pb');
+  assert.equal(res.partial, false);
+  for (const v of Object.values(res)) assert.ok(['string', 'number', 'boolean'].includes(typeof v));
+  const tree = rebuildTree(await pullAll(S, res));
+  assert.equal(anyIncomplete(tree), false);
+  assert.equal('partial' in tree, false);
+  await call('fs:releaseScan', S, 'pb');
+});
+
+test('fs:scan: a user cancel that arrives after the last entry is a complete result', async () => {
+  const S = h.makeSender(23);
+  const dir = h.mkTmp('chain2');
+  put(path.join(dir, 'a', 'b', 'file'), 100);
+  const p = call('fs:scan', S, dir, 'pc');
+  cutScan(S, 'pc', 4, () => call('fs:cancelScan', S, 'pc'));
+  const res = await p;
+  assert.equal(res.ok, true);
+  assert.equal(res.partial, false);
+  const tree = rebuildTree(await pullAll(S, res));
+  assert.equal(anyIncomplete(tree), false);
+  assert.equal('partial' in tree, false);
+  await call('fs:releaseScan', S, 'pc');
+});
+
+test('fs:scan: a new scan after a user cancel never shows the old result', async () => {
+  const S = h.makeSender(24);
+  const dir = twoDirs();
+  let p2;
+  const p1 = call('fs:scan', S, dir, 'one');
+  cutScan(S, 'one', 4, () => {
+    call('fs:cancelScan', S, 'one');
+    p2 = call('fs:scan', S, dir, 'two');
+  });
+  assert.deepEqual(await p1, { ok: false, cancelled: true });
+  assert.equal((await p2).ok, true);
+  assert.equal((await call('fs:scanChunk', S, 'one', 0)).ok, false);
+  assert.equal((await call('fs:scanChunk', S, 'two', 0)).ok, true);
+  await call('fs:releaseScan', S, 'two');
+});
+
+test('fs:scan: a window that goes away after a user cancel discards the result', async () => {
+  const S = h.makeSender(25);
+  const p = call('fs:scan', S, twoDirs(), 'pe');
+  cutScan(S, 'pe', 4, () => { call('fs:cancelScan', S, 'pe'); S.emit('destroyed'); });
+  assert.deepEqual(await p, { ok: false, cancelled: true });
+  assert.equal(existingState({ id: S.id }), undefined);
+});
+
+test('fs:cancelScan: a second cancel for the same scan changes nothing', async () => {
+  const S = h.makeSender(26);
+  const p = call('fs:scan', S, twoDirs(), 'pf');
+  const ctrl = existingState(S).scan.ctrl;
+  cutScan(S, 'pf', 4, () => { call('fs:cancelScan', S, 'pf'); call('fs:cancelScan', S, 'pf'); });
+  const res = await p;
+  assert.equal(ctrl.reason, 'user');
+  assert.equal(res.ok, true);
+  assert.equal(res.partial, true);
+  await call('fs:releaseScan', S, 'pf');
+});
+
+test('fs:scan: the P0 fixture scans without marks', async () => {
+  const S = h.makeSender(27);
+  const root = h.mkTmp('fx');
+  buildFixtureTree(root);
+  try {
+    const res = await call('fs:scan', S, root, 'pg');
+    assert.equal(res.partial, false);
+    const tree = rebuildTree(await pullAll(S, res));
+    assert.equal(anyIncomplete(tree), false);
+    assert.equal('partial' in tree, false);
+    await call('fs:releaseScan', S, 'pg');
+  } finally {
+    cleanupFixtureTree(root);
+  }
+});
