@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const Module = require('node:module');
 const { loadScanner } = require('./helpers/loadScanner');
 
 const dirs = [];
@@ -78,4 +79,33 @@ test('cleanup removes only a loader-created userData dir', () => {
   const l2 = loadScanner({ userDataDir: d });
   l2.cleanup();
   assert.equal(fs.existsSync(d), true);
+});
+
+test('each load gets fresh shared modules (senderState is not shared between loads)', () => {
+  const stateFile = path.join(fs.realpathSync(path.join(__dirname, '..')), 'src', 'main', 'senderState.js');
+  const l1 = loadScanner({});
+  const s1 = require(stateFile);
+  const l2 = loadScanner({});
+  const s2 = require(stateFile);
+  try { assert.notEqual(s1, s2); } finally { l1.cleanup(); l2.cleanup(); }
+});
+
+test('Module._load is restored after loadScanner returns', () => {
+  const before = Module._load;
+  const l = loadScanner({});
+  try {
+    assert.equal(Module._load, before);
+    let got;
+    try { got = require('electron'); } catch (_) { got = undefined; }
+    assert.notEqual(got, l.electron);
+  } finally { l.cleanup(); }
+});
+
+test('a userData dir created lazily through getPath is removed by cleanup', () => {
+  const l = loadScanner({});
+  const p = l.electron.app.getPath('userData');
+  assert.equal(fs.existsSync(p), true);
+  assert.equal(l.userData, p);
+  l.cleanup();
+  assert.equal(fs.existsSync(p), false);
 });

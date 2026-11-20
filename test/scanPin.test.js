@@ -179,6 +179,14 @@ test('pin: hardlink pair keeps the size on the first-visited path only', { skip:
   assert.equal(l.ext, '');
 });
 
+test('pin: ext and mtime come from the file system', { skip: SKIP_REASON }, async () => {
+  const { tree, byRel, paths, root } = await scanFixture();
+  assert.equal(byRel['top.txt'].ext, 'txt');
+  assert.equal(byRel['alpha/big.dat'].ext, 'dat');
+  assert.equal(byRel['top.txt'].mtime, fs.lstatSync(paths.topFile).mtimeMs);
+  assert.equal(tree.mtime, fs.lstatSync(root).mtimeMs);
+});
+
 test('pin: symlink is recorded, not followed', { skip: SKIP_REASON }, async () => {
   const { byRel, paths } = await scanFixture();
   const n = byRel['alpha/link-to-big'];
