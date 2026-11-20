@@ -71,3 +71,38 @@ test('showState: the banner shows for a partial tree in tree, chart and panel vi
   }
   S.partial = false; S.tree = null;
 });
+
+// ── delete from a partial tree ───────────────────────────────────────────────
+const mkNode = (p, isDir, extra = {}) => ({ name: p.split('/').pop(), path: p, isDir, size: 10, allocated: 10, files: 1, folders: 0, children: isDir ? [] : null, ...extra });
+function deleteTree() {
+  return { ...mkNode('/r', true), children: [mkNode('/r/a', true, { incomplete: true }), mkNode('/r/c', true), mkNode('/r/f', false)], size: 30, allocated: 30, files: 3, folders: 2 };
+}
+
+test('delete: the selected incomplete folders are counted and passed', async () => {
+  const fileops = await import(JS + 'fileops.js');
+  const calls = [];
+  globalThis.window = { dt: { deleteItems: async (paths, opts) => { calls.push([paths, opts]); return { cancelled: true, deletedPaths: [] }; } } };
+  S.tree = deleteTree();
+  const cases = [
+    [['/r/a', '/r/c'], 1], [['/r/c', '/r/f'], 0], [['/r/a'], 1], [['/r/missing'], 0],
+  ];
+  for (const [sel, n] of cases) {
+    calls.length = 0;
+    S.selectedSet = new Set(sel);
+    await fileops.deleteSelected();
+    assert.deepEqual(calls, [[sel, { incompleteCount: n }]]);
+  }
+  S.tree = null; S.selectedSet = new Set();
+});
+
+test('delete: the status after a delete keeps the partial text', async () => {
+  const fileops = await import(JS + 'fileops.js');
+  globalThis.window = { dt: { deleteItems: async () => ({ cancelled: false, deletedPaths: ['/r/f'], errors: [] }) } };
+  for (const [partialFlag, text] of [[true, 'Partial scan — sizes are lower bounds'], [false, 'Scan complete']]) {
+    S.tree = deleteTree(); S.rootPath = '/r'; S.selectedSet = new Set(['/r/f']); S.partial = partialFlag;
+    statusLog.length = 0;
+    await fileops.deleteSelected();
+    assert.equal(statusLog.at(-1), text);
+  }
+  S.tree = null; S.selectedSet = new Set(); S.partial = false;
+});
