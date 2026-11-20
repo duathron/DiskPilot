@@ -126,8 +126,8 @@ test('elements.js and index.html agree on the new element ids', async () => {
   } finally {
     globalThis.document = realDocument;
   }
-  assert.equal(real.el.scanNotice.requestedId, 'scan-notice');
-  assert.equal(real.el.partialBanner.requestedId, 'partial-banner');
+  assert.equal(real.el.scanNotice && real.el.scanNotice.requestedId, 'scan-notice');
+  assert.equal(real.el.partialBanner && real.el.partialBanner.requestedId, 'partial-banner');
   assert.match(html, /id="scan-notice"/);
   assert.match(html, /id="partial-banner"/);
 });

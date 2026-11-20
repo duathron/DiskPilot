@@ -66,7 +66,7 @@ test('delete confirm: no opts, zero, negative, fractional or non-number counts a
     { incompleteCount: '1' }, { incompleteCount: NaN }, null];
   for (const opts of bad) {
     await del([d], opts);
-    assert.equal(shown[0].detail, 'This will permanently remove the folder and ALL its contents.', JSON.stringify(opts));
+    assert.equal(shown[0].detail, 'This will permanently remove the folder and ALL its contents.', String(JSON.stringify(opts)));
   }
 });
 

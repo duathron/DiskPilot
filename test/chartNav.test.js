@@ -724,11 +724,16 @@ test('buildRow: an incomplete folder row has the mark and title, a complete one 
   assert.equal(marks[0].textContent, '…');
   assert.equal(marks[0].attrs.title ?? marks[0].title, 'Not fully scanned — size is a lower bound');
   assert.equal(walk(row, hasCls('row-name'))[0].classes.has('is-incomplete'), true);
-  assert.equal(walk(row, hasCls('row-name'))[0].className, 'row-name is-incomplete');
+  const nameClass = (r) => {
+    const found = walk(r, n => n.className.startsWith('row-name') && !n.className.startsWith('row-name-cell'));
+    assert.equal(found.length, 1);
+    return found[0].className;
+  };
+  assert.equal(nameClass(row), 'row-name is-incomplete');
   const plain = realTree.buildRow(S.tree.children[0], 1, false);
-  assert.equal(walk(plain, hasCls('row-name'))[0].className, 'row-name');
+  assert.equal(nameClass(plain), 'row-name');
   const bad = { ...S.tree.children[0], error: true };
-  assert.equal(walk(realTree.buildRow(bad, 1, false), hasCls('row-name'))[0].className, 'row-name is-error');
+  assert.equal(nameClass(realTree.buildRow(bad, 1, false)), 'row-name is-error');
   assert.equal(walk(plain, hasCls('row-incomplete-mark')).length, 0);
   assert.equal(walk(plain, hasCls('is-incomplete')).length, 0);
 });

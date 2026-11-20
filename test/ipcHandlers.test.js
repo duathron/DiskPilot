@@ -985,3 +985,10 @@ test('snapshot: an old snapshot file without the field lists as complete', async
   const entry = await listEntry(new Sender(233), 'snap-123');
   assert.equal(entry.partial, false);
 });
+
+test('the scan and snapshot handlers are registered under their channel names', () => {
+  for (const ch of ['fs:scan', 'fs:scanChunk', 'fs:releaseScan', 'fs:cancelScan', 'snapshot:saveBegin', 'snapshot:saveChunk',
+    'snapshot:saveCommit', 'snapshot:list', 'snapshot:load']) {
+    assert.equal(typeof handlers.get(ch), 'function', ch);
+  }
+});
