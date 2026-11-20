@@ -237,3 +237,113 @@ test('pin control: removing the symlink changes the node count', { skip: SKIP_RE
   const { res } = await runScan(root, 'pin-2');
   assert.equal(res.nodeCount, 15);
 });
+
+// ---- behaviour of fs:scan around the scan itself (scanId, cancel, destroyed window, odd entries) ----
+async function scanAll(loader, sender, root, id) {
+  const res = await loader.call('fs:scan', sender, root, id);
+  const chunks = [];
+  for (let i = 0; i < (res.chunkCount || 0); i++) chunks.push(await loader.call('fs:scanChunk', sender, res.scanId, i));
+  return { res, tree: res.ok ? rebuildTree(chunks) : null };
+}
+function newLoader() { const l = loadScanner({}); loaders.push(l); return l; }
+
+test('pin: a missing scan root is an error node, not a failed scan', { skip: SKIP_REASON }, async () => {
+  const root = mkRoot();
+  const l = newLoader();
+  const out = await scanAll(l, l.makeSender(1), path.join(root, 'nope'), 'm2');
+  assert.equal(out.res.ok, true);
+  assert.equal(out.res.nodeCount, 1);
+  assert.equal(out.tree.error, true);
+  assert.equal(out.tree.isDir, false);
+  assert.equal(out.tree.size, 0);
+  assert.equal(out.tree.children, null);
+});
+
+test('pin: two hardlink pairs are told apart by inode', { skip: SKIP_REASON }, async () => {
+  const root = mkRoot();
+  for (const n of ['a1', 'b1']) fs.writeFileSync(path.join(root, n), 'x'.repeat(5000));
+  fs.linkSync(path.join(root, 'a1'), path.join(root, 'a2'));
+  fs.linkSync(path.join(root, 'b1'), path.join(root, 'b2'));
+  const l = newLoader();
+  const { tree } = await scanAll(l, l.makeSender(1), root, 'h1');
+  assert.equal(tree.children.filter((c) => c.isDuplicate === true).length, 2);
+  assert.equal(tree.children.filter((c) => c.size > 0).length, 2);
+  assert.equal(tree.size, alloc(path.join(root, 'a1')) + alloc(path.join(root, 'b1')));
+});
+
+test('pin: a FIFO is neither a file nor a directory', { skip: SKIP_REASON }, async (t) => {
+  const root = mkRoot();
+  try { require('node:child_process').execFileSync('mkfifo', [path.join(root, 'pipe')]); } catch (_) { return t.skip('mkfifo unavailable'); }
+  const l = newLoader();
+  const { tree } = await scanAll(l, l.makeSender(1), root, 'f1');
+  const n = tree.children[0];
+  assert.equal(n.name, 'pipe');
+  assert.equal(n.isDir, false);
+  assert.equal(n.error, false);
+  assert.equal(n.children, null);
+  assert.equal(n.size, 0);
+  assert.equal(n.files, 0);
+  assert.equal(tree.files, 1);
+});
+
+test('pin: more than 200 entries scan to completion (the periodic yield resumes)', { skip: SKIP_REASON }, async () => {
+  const root = mkRoot();
+  for (let i = 0; i < 450; i++) fs.writeFileSync(path.join(root, `f${i}`), 'x');
+  const l = newLoader();
+  const { res, tree } = await scanAll(l, l.makeSender(1), root, 'y1');
+  assert.equal(res.nodeCount, 451);
+  assert.equal(tree.files, 450);
+});
+
+test('pin: without a scanId the scan gets a numeric one', { skip: SKIP_REASON }, async () => {
+  const root = mkRoot();
+  fs.writeFileSync(path.join(root, 'a'), 'x');
+  const l = newLoader();
+  const { res, tree } = await scanAll(l, l.makeSender(1), root, undefined);
+  assert.match(res.scanId, /^\d+$/);
+  assert.equal(tree.files, 1);
+});
+
+test('pin: scanChunk error replies', { skip: SKIP_REASON }, async () => {
+  const root = mkRoot();
+  fs.writeFileSync(path.join(root, 'a'), 'x');
+  const l = newLoader();
+  const s = l.makeSender(1);
+  assert.deepEqual(await l.call('fs:scanChunk', s, 'none', 0), { ok: false, error: 'Scan result is no longer available' });
+  await l.call('fs:scan', s, root, 'c1');
+  assert.deepEqual(await l.call('fs:scanChunk', s, 'c1', 99), { ok: false, error: 'Invalid chunk index' });
+  assert.deepEqual(await l.call('fs:scanChunk', s, 'c1', -1), { ok: false, error: 'Invalid chunk index' });
+  assert.equal((await l.call('fs:scanChunk', s, 'c1', 0)).ok, true);
+});
+
+test('pin: a newer scan cancels the older one; cancel is by id', { skip: SKIP_REASON }, async () => {
+  const root = mkRoot();
+  buildFixtureTree(root);
+  const l = newLoader();
+  const s = l.makeSender(1);
+  const a = l.call('fs:scan', s, root, 'A');
+  const b = l.call('fs:scan', s, root, 'B');
+  assert.deepEqual(await a, { ok: false, cancelled: true });
+  l.call('fs:cancelScan', s, 'B'); // A's end must not have cleared B as the current scan
+  assert.deepEqual(await b, { ok: false, cancelled: true });
+  const s2 = l.makeSender(2);
+  const c = l.call('fs:scan', s2, root, 'C');
+  l.call('fs:cancelScan', s2, 'not-C');
+  assert.equal((await c).ok, true);
+  const s3 = l.makeSender(3);
+  const d = l.call('fs:scan', s3, root, 'D');
+  l.call('fs:cancelScan', s3, 'D');
+  assert.deepEqual(await d, { ok: false, cancelled: true });
+});
+
+test('pin: a destroyed window drops the result; a throwing window gives an error reply', { skip: SKIP_REASON }, async () => {
+  const root = mkRoot();
+  fs.writeFileSync(path.join(root, 'a'), 'x');
+  const l = newLoader();
+  const gone = l.makeSender(1);
+  gone.isDestroyed = () => true;
+  assert.deepEqual(await l.call('fs:scan', gone, root, 'G'), { ok: false, cancelled: true });
+  const bad = l.makeSender(2);
+  bad.isDestroyed = () => { throw new Error('boom'); };
+  assert.deepEqual(await l.call('fs:scan', bad, root, 'E'), { ok: false, error: 'boom' });
+});
