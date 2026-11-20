@@ -717,12 +717,18 @@ test('buildRow: an incomplete folder row has the mark and title, a complete one 
   inc.incomplete = true;
   S.rows = [{ node: S.tree, depth: 0 }, { node: inc, depth: 1 }, { node: S.tree.children[0], depth: 1 }];
   const row = realTree.buildRow(inc, 1, false);
+  assert.ok(row);
   const marks = walk(row, hasCls('row-incomplete-mark'));
   assert.equal(marks.length, 1);
+  assert.equal(marks[0].tag, 'span');
   assert.equal(marks[0].textContent, '…');
   assert.equal(marks[0].attrs.title ?? marks[0].title, 'Not fully scanned — size is a lower bound');
   assert.equal(walk(row, hasCls('row-name'))[0].classes.has('is-incomplete'), true);
+  assert.equal(walk(row, hasCls('row-name'))[0].className, 'row-name is-incomplete');
   const plain = realTree.buildRow(S.tree.children[0], 1, false);
+  assert.equal(walk(plain, hasCls('row-name'))[0].className, 'row-name');
+  const bad = { ...S.tree.children[0], error: true };
+  assert.equal(walk(realTree.buildRow(bad, 1, false), hasCls('row-name'))[0].className, 'row-name is-error');
   assert.equal(walk(plain, hasCls('row-incomplete-mark')).length, 0);
   assert.equal(walk(plain, hasCls('is-incomplete')).length, 0);
 });
@@ -734,6 +740,8 @@ test('buildRow: a hostile incomplete name stays text', () => {
   inc.incomplete = true;
   S.rows = [{ node: S.tree, depth: 0 }, { node: inc, depth: 1 }];
   const row = realTree.buildRow(inc, 1, false);
+  assert.ok(row);
+  assert.equal(walk(row, hasCls('row-name')).length, 1);
   const nameEl = walk(row, hasCls('row-name'))[0];
   assert.equal(nameEl.textContent, '<img src=x onerror=alert(1)>');
   assert.equal(nameEl.children.length, 0);

@@ -36,14 +36,22 @@ test('cancelScanCtrl: precedence table', () => {
 test('cancelScanCtrl: an unknown reason throws and leaves the ctrl untouched', () => {
   for (const bad of ['bogus', 'USER', undefined, null]) {
     const c = createCtrl();
-    assert.throws(() => cancelScanCtrl(c, bad), TypeError);
+    assert.throws(() => cancelScanCtrl(c, bad), { name: 'TypeError', message: 'Unknown cancel reason' });
     assert.equal(c.cancelled, false);
     assert.equal(c.reason, null);
   }
   const c = createCtrl();
   cancelScanCtrl(c, 'user');
-  assert.throws(() => cancelScanCtrl(c, 'bogus'), TypeError);
+  assert.throws(() => cancelScanCtrl(c, 'bogus'), { name: 'TypeError', message: 'Unknown cancel reason' });
   assert.equal(c.reason, 'user');
+});
+
+test('cancelScanCtrl: strict mode: a frozen ctrl throws instead of failing silently', () => {
+  assert.throws(() => cancelScanCtrl(Object.freeze(createCtrl()), 'user'), TypeError);
+  const c = createCtrl();
+  cancelScanCtrl(c, 'user');
+  Object.freeze(c);
+  assert.throws(() => cancelScanCtrl(c, 'window'), TypeError);
 });
 
 test('createCtrl: every call returns its own object', () => {

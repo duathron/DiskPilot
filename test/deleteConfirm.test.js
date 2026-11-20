@@ -33,16 +33,27 @@ const mkDir = (n) => { const d = path.join(tmp, n); fs.mkdirSync(d); return d; }
 const SINGLE = 'This folder was not fully scanned; its real size is larger.';
 const PLURAL = 'Some of these folders were not fully scanned; their real size is larger.';
 const sender = { send() {} };
-const del = (paths, opts) => handlers.get('fs:deleteBatch')({ sender }, paths, opts);
+test('delete confirm: the handler is registered', () => {
+  assert.equal(typeof handlers.get('fs:deleteBatch'), 'function');
+});
+
+// Runs the handler and fails with an assertion (not a crash) if it throws or shows no dialog.
+async function del(paths, opts) {
+  shown.length = 0;
+  const fn = handlers.get('fs:deleteBatch');
+  assert.equal(typeof fn, 'function');
+  let res;
+  await assert.doesNotReject(async () => { res = await fn({ sender }, paths, opts); });
+  assert.equal(shown.length, 1);
+  return res;
+}
 
 test('delete confirm: an incomplete target adds the extra line', async () => {
-  shown.length = 0;
   await del([mkDir('one')], { incompleteCount: 1 });
   assert.ok(shown[0].detail.includes(SINGLE));
 });
 
 test('delete confirm: several incomplete targets use the plural line', async () => {
-  shown.length = 0;
   await del([mkDir('two-a'), mkDir('two-b')], { incompleteCount: 2 });
   assert.ok(shown[0].detail.includes(PLURAL));
   assert.ok(shown[0].detail.includes('Selected items will be removed.'));
@@ -54,14 +65,12 @@ test('delete confirm: no opts, zero, negative, fractional or non-number counts a
   const bad = [undefined, {}, { incompleteCount: 0 }, { incompleteCount: -1 }, { incompleteCount: 1.5 },
     { incompleteCount: '1' }, { incompleteCount: NaN }, null];
   for (const opts of bad) {
-    shown.length = 0;
     await del([d], opts);
-    assert.ok(!shown[0].detail.includes('not fully scanned'), JSON.stringify(opts));
+    assert.equal(shown[0].detail, 'This will permanently remove the folder and ALL its contents.', JSON.stringify(opts));
   }
 });
 
 test('delete confirm: the extra line follows today\'s detail after a blank line', async () => {
-  shown.length = 0;
   const d = mkDir('order');
   await del([d], { incompleteCount: 1 });
   assert.equal(shown[0].detail, `This will permanently remove the folder and ALL its contents.\n\n${SINGLE}`);

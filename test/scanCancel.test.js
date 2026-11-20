@@ -11,7 +11,13 @@ const { createCtrl } = require('../src/main/scanCtrl');
 const { call, existingState } = h;
 
 const cutUser = (ctrl, n, reason = 'user') => h.cutAtVisit(ctrl, n, () => cancelScanCtrl(ctrl, reason));
-const run = (dir, ctrl) => scanNode(dir, h.makeSender(1), 's', ctrl, new Set());
+const runRaw = (dir, ctrl) => scanNode(dir, h.makeSender(1), 's', ctrl, new Set());
+// A scan that must return a node: a null result is an assertion failure, not a crash later on.
+const run = async (dir, ctrl) => {
+  const n = await runRaw(dir, ctrl);
+  assert.notEqual(n, null, 'scanNode returned null');
+  return n;
+};
 
 function put(file, n) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -78,7 +84,7 @@ test('scanNode: a superseded or window cancel before the first child returns nul
   for (const reason of ['superseded', 'window']) {
     const ctrl = createCtrl();
     cancelScanCtrl(ctrl, reason);
-    assert.equal(await run(dir, ctrl), null, reason);
+    assert.equal(await runRaw(dir, ctrl), null, reason);
   }
 });
 
@@ -154,7 +160,7 @@ test('scanNode: reason matrix at the same cut', async () => {
     const dir = twoDirs();
     const ctrl = createCtrl();
     cutUser(ctrl, 4, reason);
-    const res = await run(dir, ctrl);
+    const res = await runRaw(dir, ctrl);
     assert.equal(res === null ? 'null' : 'node', expect[reason], reason);
   }
 });
@@ -166,7 +172,7 @@ test('scanNode: a superseded or window pre-cancel on a single-file root returns 
   for (const reason of ['superseded', 'window']) {
     const ctrl = createCtrl();
     cancelScanCtrl(ctrl, reason);
-    assert.equal(await run(f, ctrl), null, reason);
+    assert.equal(await runRaw(f, ctrl), null, reason);
   }
   const ctrl = createCtrl();
   cancelScanCtrl(ctrl, 'user');
@@ -178,7 +184,7 @@ test('scanNode: a user cancel overridden by supersede mid-unwind returns null', 
   const dir = twoDirs();
   const ctrl = createCtrl();
   h.cutAtVisit(ctrl, 4, () => { cancelScanCtrl(ctrl, 'user'); cancelScanCtrl(ctrl, 'superseded'); });
-  assert.equal(await run(dir, ctrl), null);
+  assert.equal(await runRaw(dir, ctrl), null);
 });
 
 test('scanNode: an unreadable directory is an error node, never incomplete', async (t) => {
@@ -346,5 +352,40 @@ test('fs:scan: the P0 fixture scans without marks', async () => {
     await call('fs:releaseScan', S, 'pg');
   } finally {
     cleanupFixtureTree(root);
+  }
+});
+
+test('fs:cancelScan: a cancel for another scan id leaves the running scan complete', async () => {
+  const S = h.makeSender(28);
+  const p = call('fs:scan', S, twoDirs(), 'pw');
+  const ctrl = existingState(S).scan.ctrl;
+  await call('fs:cancelScan', S, 'not-pw');
+  assert.equal(ctrl.cancelled, false);
+  assert.equal(ctrl.reason, null);
+  const res = await p;
+  assert.equal(res.ok, true);
+  assert.equal(res.partial, false);
+  assert.equal(res.nodeCount, 5);
+  await call('fs:releaseScan', S, 'pw');
+});
+
+test('fs:cancelScan: with no running scan it replies nothing and throws nothing', async () => {
+  const S = h.makeSender(29);
+  await call('fs:scan', S, makeFixture(), 'pdone');
+  assert.doesNotThrow(() => call('fs:cancelScan', S, 'pdone'));
+  assert.doesNotThrow(() => call('fs:cancelScan', S, 'other'));
+  assert.equal(existingState(S).scan, null);
+  await call('fs:releaseScan', S, 'pdone');
+});
+
+test('fs:scan: a superseded or window cancel after the last entry still discards the result', async () => {
+  for (const reason of ['superseded', 'window']) {
+    const S = h.makeSender(reason === 'superseded' ? 30 : 31);
+    const dir = h.mkTmp('chain3');
+    put(path.join(dir, 'a', 'b', 'file'), 100);
+    const p = call('fs:scan', S, dir, `pd-${reason}`);
+    cutScan(S, 'x', 4, () => cancelScanCtrl(existingState(S).scan.ctrl, reason));
+    assert.deepEqual(await p, { ok: false, cancelled: true }, reason);
+    assert.equal(existingState(S).transfer, null);
   }
 });

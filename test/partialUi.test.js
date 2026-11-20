@@ -34,6 +34,7 @@ test('partial.js: the copy constants are exactly the designed texts', () => {
 test('partial.js: isIncomplete is true only for incomplete === true', () => {
   assert.equal(partial.isIncomplete({ incomplete: true }), true);
   for (const n of [{}, { incomplete: false }, { incomplete: 'yes' }, null, undefined]) {
+    assert.doesNotThrow(() => partial.isIncomplete(n));
     assert.equal(partial.isIncomplete(n), false);
   }
 });
@@ -67,7 +68,7 @@ test('showState: the banner shows for a partial tree in tree, chart and panel vi
     el.partialBanner.hidden = null; el.partialBanner.textContent = '';
     scan.showState(state);
     assert.equal(el.partialBanner.hidden, hidden, `${p} ${!!tree} ${state}`);
-    if (!hidden) assert.equal(el.partialBanner.textContent, partial.PARTIAL_BANNER_TEXT);
+    assert.equal(el.partialBanner.textContent, hidden ? '' : partial.PARTIAL_BANNER_TEXT);
   }
   S.partial = false; S.tree = null;
 });
@@ -105,4 +106,33 @@ test('delete: the status after a delete keeps the partial text', async () => {
     assert.equal(statusLog.at(-1), text);
   }
   S.tree = null; S.selectedSet = new Set(); S.partial = false;
+});
+
+// ── static wiring: real state.js, elements.js ids and index.html ─────────────
+test('state.js: a fresh S starts neither partial nor stopping', async () => {
+  const real = await import(JS + 'state.js');
+  assert.equal(real.S.partial, false);
+  assert.equal(real.S.stopping, false);
+});
+
+test('elements.js and index.html agree on the new element ids', () => {
+  const fs = require('node:fs');
+  const elements = fs.readFileSync(path.join(ROOT, 'src/renderer/js/elements.js'), 'utf8');
+  const html = fs.readFileSync(path.join(ROOT, 'src/renderer/index.html'), 'utf8');
+  assert.match(elements, /^export const el = \{/m);
+  assert.match(elements, /scanNotice\s*: \$\('scan-notice'\)/);
+  assert.match(elements, /partialBanner\s*: \$\('partial-banner'\)/);
+  assert.match(html, /id="scan-notice"/);
+  assert.match(html, /id="partial-banner"/);
+});
+
+test('delete: with no tree the status line is not touched and nothing throws', async () => {
+  const fileops = await import(JS + 'fileops.js');
+  globalThis.window = { dt: { deleteItems: async () => ({ cancelled: false, deletedPaths: ['/x'], errors: [] }) } };
+  S.tree = null; S.selectedSet = new Set(['/x']); S.partial = true;
+  statusLog.length = 0;
+  await assert.doesNotReject(fileops.deleteSelected());
+  assert.equal(statusLog.includes('Partial scan — sizes are lower bounds'), false);
+  assert.equal(statusLog.includes('Scan complete'), false);
+  S.selectedSet = new Set(); S.partial = false;
 });

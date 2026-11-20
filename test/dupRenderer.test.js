@@ -373,4 +373,6 @@ test('panel: a complete scan shows no partial note', async () => {
   fakeDt({ result: [] });
   await dups.renderDuplicatesPanel();
   assert.doesNotMatch(el.featurePanel.innerHTML, /may miss duplicates/);
+  assert.doesNotMatch(el.featurePanel.innerHTML, /partial-note/);
+  assert.match(el.featurePanel.innerHTML, /unnecessary space<\/div>\s*<\/div>/);
 });

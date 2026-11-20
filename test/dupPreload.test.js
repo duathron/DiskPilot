@@ -41,6 +41,7 @@ test('duplicate-search calls reach their channels with their arguments', () => {
 
 test('deleteItems forwards the options argument', () => {
   calls.length = 0;
+  assert.equal(typeof api.deleteItems, 'function');
   api.deleteItems(['/a'], { incompleteCount: 1 });
   assert.deepEqual(calls, [['fs:deleteBatch', ['/a'], { incompleteCount: 1 }]]);
 });

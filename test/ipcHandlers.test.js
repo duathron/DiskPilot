@@ -928,12 +928,19 @@ test('snapshot:load from an already destroyed sender resolves ok:false instead o
 });
 
 // ── snapshot partial flag ────────────────────────────────────────────────────
+async function listEntry(sender, id) {
+  const r = await call('snapshot:list', sender);
+  assert.equal(r && r.ok, true);
+  const e = r.list.find(x => x.id === id);
+  assert.ok(e, `list entry ${id}`);
+  return e;
+}
 async function uploadWith(sender, extra) {
   const b = await call('snapshot:saveBegin', sender, { rootPath: '/r', nodeCount: 1, ...extra });
-  assert.equal(b.ok, true);
+  assert.equal(b && b.ok, true);
   assert.equal((await call('snapshot:saveChunk', sender, b.uploadId, chunkOf([d('root', [])], [-1]))).ok, true);
   const res = await call('snapshot:saveCommit', sender, b.uploadId);
-  assert.equal(res.ok, true);
+  assert.equal(res && res.ok, true);
   const saved = JSON.parse(fs.readFileSync(path.join(USER_DATA, 'snapshots', `${res.id}.json`), 'utf8'));
   return { res, saved };
 }
@@ -942,9 +949,10 @@ test('snapshot: a partial upload is stored with partial:true and listed and load
   const S = new Sender(230);
   const { res, saved } = await uploadWith(S, { partial: true });
   assert.equal(saved.partial, true);
-  const entry = (await call('snapshot:list', S)).list.find(e => e.id === res.id);
+  const entry = await listEntry(S, res.id);
   assert.equal(entry.partial, true);
   const ld = await call('snapshot:load', S, res.id);
+  assert.equal(ld && ld.ok, true);
   assert.equal(ld.meta.partial, true);
 });
 
@@ -952,9 +960,10 @@ test('snapshot: a complete upload has no partial key on disk and lists as comple
   const S = new Sender(231);
   const { res, saved } = await uploadWith(S, {});
   assert.equal('partial' in saved, false);
-  const entry = (await call('snapshot:list', S)).list.find(e => e.id === res.id);
+  const entry = await listEntry(S, res.id);
   assert.equal(entry.partial, false);
   const ld = await call('snapshot:load', S, res.id);
+  assert.equal(ld && ld.ok, true);
   assert.equal(ld.meta.partial, false);
 });
 
@@ -963,7 +972,7 @@ test('snapshot: only the value true makes a snapshot partial', async () => {
   for (const v of ['true', 1, {}]) {
     const { res, saved } = await uploadWith(S, { partial: v });
     assert.equal('partial' in saved, false, String(v));
-    assert.equal((await call('snapshot:list', S)).list.find(e => e.id === res.id).partial, false);
+    assert.equal((await listEntry(S, res.id)).partial, false);
   }
 });
 
@@ -973,6 +982,6 @@ test('snapshot: an old snapshot file without the field lists as complete', async
   fs.writeFileSync(path.join(dir, 'snap-123.json'), JSON.stringify({
     version: '1', id: 'snap-123', rootPath: '/o', savedAt: 1, tree: { size: 1, files: 1, folders: 0 },
   }));
-  const entry = (await call('snapshot:list', new Sender(233))).list.find(e => e.id === 'snap-123');
+  const entry = await listEntry(new Sender(233), 'snap-123');
   assert.equal(entry.partial, false);
 });
