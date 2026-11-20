@@ -2,6 +2,7 @@
 // Runs the real src/renderer/js/scan.js and snapshots.js against fake DOM-dependent modules
 // (test/stubs) and a fake window.dt, to pin the renderer side of the chunked transfer.
 const test   = require('node:test');
+const { mock } = test;
 const assert = require('node:assert/strict');
 const path   = require('node:path');
 const { pathToFileURL } = require('node:url');
@@ -47,14 +48,14 @@ const loadReply = (id) => {
 };
 
 function fakeDt(over = {}) {
-  const log = { released: [], chunks: [], aborted: [], saved: [], committed: [], loadChunks: [], loadReleased: [] };
+  const log = { cancelled: [], released: [], chunks: [], aborted: [], saved: [], committed: [], loadChunks: [], loadReleased: [] };
   const flat = codec.flattenTree(sampleTree());
   const dt = {
     trackEvent() {},
     scan: async (p, id) => ({ ok: true, scanId: id, nodeCount: flat.nodes.length, chunkCount: codec.chunkCount(flat.nodes.length, 1) }),
     scanChunk: async (id, i) => { log.chunks.push(i); const c = codec.sliceChunk(flat, i, 1); return { ok: true, ...c }; },
     releaseScan: (id) => { log.released.push(id); },
-    cancelScan() {},
+    cancelScan(id) { log.cancelled.push(id); },
     saveSnapshotBegin: async (m) => ({ ok: true, uploadId: 'U1' }),
     saveSnapshotChunk: async (id, c) => { log.saved.push(c); return { ok: true }; },
     saveSnapshotCommit: async (id) => { log.committed.push(id); return { ok: true, id: 'snap-1', savedAt: 1 }; },
@@ -71,6 +72,8 @@ function fakeDt(over = {}) {
 
 function reset() {
   S.tree = null; S.scanning = false; S.scanId = null; S.expanded.clear();
+  S.partial = false; S.stopping = false;
+  el.partialBanner = { hidden: null, textContent: '', classList: { toggle(c, on) { if (c === 'hidden') el.partialBanner.hidden = on; } } };
   statusLog.length = 0; globalThis.alerts.length = 0;
 }
 
@@ -132,17 +135,22 @@ test('scan: a chunk failure with no message says Unknown', async () => {
   assert.equal(statusLog.at(-1), 'Error: Unknown');
 });
 
-test('scan: cancel while loading returns silently and still releases', async () => {
+test('scan: Cancel while loading results is ignored and the complete result opens', async () => {
   reset();
+  const flat = codec.flattenTree(sampleTree());
   const { log } = fakeDt({
     scanChunk: async (id, i) => {
       if (i === 1) scan.cancelScan();
-      return { ok: true, nodes: [], parents: [] };
+      return { ok: true, ...codec.sliceChunk(flat, i, 1) };
     },
   });
   await scan.triggerScan('/r');
-  assert.equal(S.tree, null);
-  assert.equal(statusLog.at(-1), 'Scan cancelled.');
+  assert.deepEqual(S.tree, sampleTree());
+  assert.equal(S.partial, false);
+  assert.equal(statusLog.at(-1), 'Scan complete');
+  assert.equal(statusLog.includes('Scan cancelled.'), false);
+  assert.equal(statusLog.includes('Stopping…'), false);
+  assert.deepEqual(log.cancelled, []);
   assert.equal(log.released.length, 1);
 });
 
@@ -233,25 +241,30 @@ test('scan: a stale ok reply neither loads chunks nor overwrites the newer headl
   assert.deepEqual(log.released, [ids[0], ids[1]]);
 });
 
-test('scan: a cancelled reply after the user cancelled does nothing more', async () => {
+test('scan: a discard reply while stopping ends the scan view with "Scan cancelled."', async () => {
   reset();
   const first = deferred();
   fakeDt({ scan: () => first.promise });
   const p = scan.triggerScan('/r');
   await tick();
   scan.cancelScan();
-  statusLog.length = 0;
   first.resolve({ ok: false, cancelled: true });
   await p;
-  assert.deepEqual(statusLog, []);
+  assert.equal(statusLog.at(-1), 'Scan cancelled.');
+  assert.equal(S.scanning, false);
+  assert.equal(S.stopping, false);
+  assert.equal(S.scanId, null);
+  assert.equal(el.stateEmpty.style.display, 'flex');
+  assert.equal(el.btnScan.disabled, false);
 });
 
-test('scan: a chunk call that rejects after a cancel leaves state and status alone', async () => {
+test('scan: a chunk failure after an ignored Cancel shows the error like any other', async () => {
   reset();
-  fakeDt({ scanChunk: async () => { scan.cancelScan(); throw new Error('late boom'); } });
+  const { log } = fakeDt({ scanChunk: async () => { scan.cancelScan(); throw new Error('late boom'); } });
   await scan.triggerScan('/r');
-  assert.equal(statusLog.at(-1), 'Scan cancelled.');
-  assert.equal(statusLog.some(m => m.startsWith('Error:')), false);
+  assert.equal(statusLog.at(-1), 'Error: late boom');
+  assert.deepEqual(log.cancelled, []);
+  assert.equal(S.scanning, false);
 });
 
 test('scan: a chunk call that rejects after being superseded leaves the newer scan alone', async () => {
@@ -262,6 +275,198 @@ test('scan: a chunk call that rejects after being superseded leaves the newer sc
   assert.equal(S.scanning, true);
   assert.equal(statusLog.some(m => m.startsWith('Error:')), false);
   assert.equal(el.btnScan.disabled, true);
+});
+
+// ── P1: cancel keeps the result ──────────────────────────────────────────────
+async function startPending() {
+  reset();
+  const first = deferred();
+  const dtx = fakeDt({ scan: () => first.promise });
+  const p = scan.triggerScan('/r');
+  await tick();
+  return { first, p, ...dtx, id: S.scanId };
+}
+const partialTree = () => ({ ...dir('root', [file('a', 5)]), incomplete: true, partial: true });
+function partialReply(id, tree = partialTree()) {
+  const flat = codec.flattenTree(tree);
+  return { flat, reply: { ok: true, partial: true, scanId: id, nodeCount: flat.nodes.length, chunkCount: codec.chunkCount(flat.nodes.length, 1) } };
+}
+
+test('cancel: Stopping… is shown, S.scanId is kept, main is asked once', async () => {
+  const { first, p, log, id } = await startPending();
+  scan.cancelScan(); scan.cancelScan();
+  assert.deepEqual(log.cancelled, [id]);
+  assert.equal(S.stopping, true);
+  assert.equal(S.scanId, id);
+  assert.equal(S.scanning, true);
+  assert.equal(el.scanHeadline.textContent, 'Stopping…');
+  assert.equal(statusLog.at(-1), 'Stopping…');
+  assert.equal(el.btnScan.disabled, false);
+  assert.equal(el.btnStop.disabled, true);
+  first.resolve({ ok: false, cancelled: true });
+  await p;
+});
+
+test('cancel: the slow-stop notice appears at 3 s, not before, and the wait continues', async () => {
+  const { first, p } = await startPending();
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    scan.cancelScan();
+    mock.timers.tick(2999);
+    assert.equal(el.scanNotice.textContent, '');
+    mock.timers.tick(1);
+    assert.equal(el.scanNotice.textContent, scan.STOP_SLOW_TEXT);
+    assert.equal(S.scanning, true);
+    assert.equal(S.stopping, true);
+  } finally {
+    mock.timers.reset();
+  }
+  first.resolve({ ok: false, cancelled: true });
+  await p;
+});
+
+test('cancel: a partial reply loads and opens like a finished scan', async () => {
+  const { first, p, log, id } = await startPending();
+  scan.cancelScan();
+  const { flat, reply } = partialReply(id);
+  const dtx = globalThis.window.dt;
+  dtx.scanChunk = async (sid, i) => ({ ok: true, ...codec.sliceChunk(flat, i, 1) });
+  first.resolve(reply);
+  await p;
+  assert.equal(S.partial, true);
+  assert.equal(S.stopping, false);
+  assert.equal(S.scanning, false);
+  assert.deepEqual(S.tree, partialTree());
+  assert.equal(statusLog.at(-1), 'Partial scan — sizes are lower bounds');
+  assert.equal(el.treeWrap.style.display, 'flex');
+  assert.equal(el.partialBanner.hidden, false);
+  assert.equal(statusLog.includes('Scan cancelled.'), false);
+  assert.equal(log.released.length, 1);
+  assert.equal(el.btnScan.disabled, false);
+});
+
+test('cancel: a complete reply after Cancel (the cancel raced the end) opens as complete', async () => {
+  const { first, p, id } = await startPending();
+  scan.cancelScan();
+  const flat = codec.flattenTree(sampleTree());
+  globalThis.window.dt.scanChunk = async (sid, i) => ({ ok: true, ...codec.sliceChunk(flat, i, 1) });
+  first.resolve({ ok: true, partial: false, scanId: id, nodeCount: flat.nodes.length, chunkCount: 3 });
+  await p;
+  assert.equal(S.partial, false);
+  assert.equal(statusLog.at(-1), 'Scan complete');
+  assert.equal(el.partialBanner.hidden, true);
+});
+
+test('cancel: the next scan resets the partial state', async () => {
+  const { first, p, id } = await startPending();
+  scan.cancelScan();
+  const { flat, reply } = partialReply(id);
+  globalThis.window.dt.scanChunk = async (sid, i) => ({ ok: true, ...codec.sliceChunk(flat, i, 1) });
+  first.resolve(reply);
+  await p;
+  assert.equal(S.partial, true);
+  await tick();
+  const seen = [];
+  const full = codec.flattenTree(sampleTree());
+  fakeDt({
+    scan: async (pp, sid) => { seen.push([S.partial, S.stopping]); return { ok: true, partial: false, scanId: sid, nodeCount: full.nodes.length, chunkCount: 3 }; },
+    scanChunk: async (sid, i) => ({ ok: true, ...codec.sliceChunk(full, i, 1) }),
+  });
+  await scan.triggerScan('/r');
+  assert.deepEqual(seen, [[false, false]]);
+  assert.equal(el.partialBanner.hidden, true);
+});
+
+test('cancel: a new scan during Stopping drops the old result', async () => {
+  const first = deferred();
+  const second = deferred();
+  reset();
+  let calls = 0;
+  const ids = [];
+  const { log } = fakeDt({ scan: (pp, sid) => { ids.push(sid); return ++calls === 1 ? first.promise : second.promise; } });
+  const p1 = scan.triggerScan('/r');
+  await tick();
+  scan.cancelScan();
+  const p2 = scan.triggerScan('/r');
+  await tick();
+  first.resolve({ ok: true, partial: true, scanId: ids[0], nodeCount: 1, chunkCount: 1 });
+  await p1;
+  assert.deepEqual(log.released, [ids[0]]);
+  assert.deepEqual(log.chunks, []);
+  assert.equal(S.stopping, false);
+  const full = codec.flattenTree(sampleTree());
+  globalThis.window.dt.scanChunk = async (sid, i) => ({ ok: true, ...codec.sliceChunk(full, i, 1) });
+  second.resolve({ ok: true, partial: false, scanId: ids[1], nodeCount: full.nodes.length, chunkCount: 3 });
+  await p2;
+  assert.deepEqual(S.tree, sampleTree());
+  assert.equal(S.partial, false);
+});
+
+test('cancel: an empty-path Scan press during Stopping changes nothing', async () => {
+  const { first, p, log } = await startPending();
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    scan.cancelScan();
+    el.pathInput.value = '';
+    await scan.triggerScan('');
+    assert.equal(S.stopping, true);
+    mock.timers.tick(3000);
+    assert.equal(el.scanNotice.textContent, scan.STOP_SLOW_TEXT);
+  } finally {
+    mock.timers.reset();
+  }
+  assert.deepEqual(log.cancelled.length, 1);
+  first.resolve({ ok: false, cancelled: true });
+  await p;
+});
+
+test('cancel: Scan and Refresh are disabled again while Loading results', async () => {
+  reset();
+  S.rootPath = '/r';
+  const seen = [];
+  const flat = codec.flattenTree(sampleTree());
+  fakeDt({ scanChunk: async (sid, i) => { seen.push([el.btnScan.disabled, el.btnRefresh.disabled]); return { ok: true, ...codec.sliceChunk(flat, i, 1) }; } });
+  await scan.triggerScan('/r');
+  assert.deepEqual(seen[0], [true, true]);
+});
+
+test('cancel: with no scan running Cancel does nothing', () => {
+  reset();
+  const { log } = fakeDt();
+  scan.cancelScan();
+  assert.deepEqual(log.cancelled, []);
+  assert.deepEqual(statusLog, []);
+});
+
+test('setToolbarBusy: Scan and Refresh stay usable only while stopping', () => {
+  reset();
+  S.rootPath = '/r';
+  S.stopping = true;
+  scan.setToolbarBusy(true);
+  assert.equal(el.btnScan.disabled, false);
+  assert.equal(el.btnRefresh.disabled, false);
+  S.stopping = false;
+  scan.setToolbarBusy(true);
+  assert.equal(el.btnScan.disabled, true);
+  assert.equal(el.btnRefresh.disabled, true);
+});
+
+test('progress: only events of the current scan, while scanning and not stopping, update the view', () => {
+  reset();
+  let handler;
+  fakeDt({ onScanProgress: (cb) => { handler = cb; } });
+  scan.setupScanProgress();
+  S.scanning = true; S.scanId = 'A';
+  handler({ scanId: 'A', path: '/p', size: 5 });
+  assert.equal(el.scanCurrentPath.textContent, '/p');
+  handler({ scanId: 'B', path: '/q', size: 9 });
+  assert.equal(el.scanCurrentPath.textContent, '/p');
+  S.stopping = true;
+  handler({ scanId: 'A', path: '/z', size: 9 });
+  assert.equal(el.scanCurrentPath.textContent, '/p');
+  S.stopping = false; S.scanning = false;
+  handler({ scanId: 'A', path: '/z', size: 9 });
+  assert.equal(el.scanCurrentPath.textContent, '/p');
 });
 
 // ── snapshots.js ─────────────────────────────────────────────────────────────
