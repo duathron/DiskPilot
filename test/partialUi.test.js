@@ -115,13 +115,19 @@ test('state.js: a fresh S starts neither partial nor stopping', async () => {
   assert.equal(real.S.stopping, false);
 });
 
-test('elements.js and index.html agree on the new element ids', () => {
+test('elements.js and index.html agree on the new element ids', async () => {
   const fs = require('node:fs');
-  const elements = fs.readFileSync(path.join(ROOT, 'src/renderer/js/elements.js'), 'utf8');
   const html = fs.readFileSync(path.join(ROOT, 'src/renderer/index.html'), 'utf8');
-  assert.match(elements, /^export const el = \{/m);
-  assert.match(elements, /scanNotice\s*: \$\('scan-notice'\)/);
-  assert.match(elements, /partialBanner\s*: \$\('partial-banner'\)/);
+  const realDocument = globalThis.document;
+  globalThis.document = { getElementById: (id) => ({ requestedId: id }) };
+  let real;
+  try {
+    real = await import(JS + 'elements.js');
+  } finally {
+    globalThis.document = realDocument;
+  }
+  assert.equal(real.el.scanNotice.requestedId, 'scan-notice');
+  assert.equal(real.el.partialBanner.requestedId, 'partial-banner');
   assert.match(html, /id="scan-notice"/);
   assert.match(html, /id="partial-banner"/);
 });
