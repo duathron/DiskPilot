@@ -378,3 +378,25 @@ test('pin: a sparse file is sized by its allocated blocks, not its length', { sk
   assert.equal(n.allocated, st.blocks * 512);
   assert.ok(n.allocated < st.size);
 });
+
+async function yieldsOf(loader, n, id) {
+  const root = mkRoot();
+  for (let i = 0; i < n; i++) fs.writeFileSync(path.join(root, `f${i}`), 'x');
+  const orig = global.setImmediate;
+  let calls = 0;
+  global.setImmediate = (...a) => { calls++; return orig(...a); };
+  try { await loader.call('fs:scan', loader.makeSender(1), root, id); } finally { global.setImmediate = orig; }
+  return calls;
+}
+
+test('pin: the yield boundary is the 200th node', { skip: SKIP_REASON }, async () => {
+  const l = newLoader();
+  assert.equal(await yieldsOf(l, 198, 'b1'), 0); // 199 nodes
+  assert.equal(await yieldsOf(l, 199, 'b2'), 1); // 200 nodes
+});
+
+test('pin: the yield counter restarts with every scan', { skip: SKIP_REASON }, async () => {
+  const l = newLoader();
+  assert.equal(await yieldsOf(l, 100, 'r1'), 0); // 101 nodes
+  assert.equal(await yieldsOf(l, 100, 'r2'), 0); // still 101 nodes, not 202 in total
+});
