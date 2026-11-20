@@ -347,3 +347,34 @@ test('pin: a destroyed window drops the result; a throwing window gives an error
   bad.isDestroyed = () => { throw new Error('boom'); };
   assert.deepEqual(await l.call('fs:scan', bad, root, 'E'), { ok: false, error: 'boom' });
 });
+
+test('pin: the scan yields to the event loop every 200 nodes', { skip: SKIP_REASON }, async () => {
+  const count = async (n) => {
+    const root = mkRoot();
+    for (let i = 0; i < n; i++) fs.writeFileSync(path.join(root, `f${i}`), 'x');
+    const l = newLoader();
+    const sender = l.makeSender(1);
+    const orig = global.setImmediate;
+    let calls = 0;
+    global.setImmediate = (...a) => { calls++; return orig(...a); };
+    try { await l.call('fs:scan', sender, root, `yield-${n}`); } finally { global.setImmediate = orig; }
+    return calls;
+  };
+  assert.equal(await count(5), 0);
+  assert.equal(await count(400), 2); // 401 nodes: yields at the 200th and the 400th
+});
+
+test('pin: a sparse file is sized by its allocated blocks, not its length', { skip: SKIP_REASON }, async (t) => {
+  const root = mkRoot();
+  const f = path.join(root, 'sparse.dat');
+  fs.writeFileSync(f, '');
+  fs.truncateSync(f, 1048576);
+  const st = fs.lstatSync(f);
+  if (st.blocks * 512 >= st.size) return t.skip('file system allocates a truncated file in full');
+  const l = newLoader();
+  const { tree } = await scanAll(l, l.makeSender(1), root, 'sp1');
+  const n = tree.children[0];
+  assert.equal(n.size, st.blocks * 512);
+  assert.equal(n.allocated, st.blocks * 512);
+  assert.ok(n.allocated < st.size);
+});
