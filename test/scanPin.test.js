@@ -27,6 +27,7 @@ test('buildFixtureTree creates the notable entries', { skip: SKIP_REASON }, () =
   assert.equal(sz(paths.bigFile), 16385);
   assert.equal(sz(paths.midFile), 4097);
   assert.equal(sz(paths.deepFile), 1);
+  assert.equal(sz(paths.upperFile), 1);
   assert.equal(sz(paths.leafFile), 8193);
   assert.equal(sz(paths.hardlinkA), 8193);
   assert.equal(sz(paths.hardlinkB), 8193);
@@ -69,7 +70,7 @@ function scanFixture() {
       const root = mkRoot();
       const { paths } = buildFixtureTree(root);
       // distinct, old mtimes: ctime stays 'now', so mtime and ctime can be told apart
-      fs.utimesSync(paths.topFile, 1_000_000_000, 1_000_000_000);
+      fs.utimesSync(paths.topFile, 1_000_000_500, 1_000_000_000);
       fs.utimesSync(root, 1_000_000_001, 1_000_000_001);
       const scan = await runScan(root, 'pin-1');
       const rel = (n) => path.relative(root, n.path);
@@ -99,14 +100,14 @@ test('pin: fs:scan reply scalar fields', { skip: SKIP_REASON }, async () => {
   const { res } = await scanFixture();
   assert.equal(res.ok, true);
   assert.equal(res.scanId, 'pin-1');
-  assert.equal(res.nodeCount, 15);
+  assert.equal(res.nodeCount, 16);
   assert.equal(res.chunkCount, 1);
 });
 
 test('pin: node count via flattenTree', { skip: SKIP_REASON }, async () => {
   const { flat, byRel } = await scanFixture();
-  assert.equal(flat.nodes.length, 15);
-  assert.deepEqual(Object.keys(byRel).sort(), ['.', 'alpha', 'alpha/big.dat', 'alpha/hl-a.dat', 'alpha/link-to-big',
+  assert.equal(flat.nodes.length, 16);
+  assert.deepEqual(Object.keys(byRel).sort(), ['.', 'alpha', 'alpha/X.TXT', 'alpha/big.dat', 'alpha/hl-a.dat', 'alpha/link-to-big',
     'alpha/mid.dat', 'alpha/nested', 'alpha/nested/deep.txt', 'alpha/nested/deeper', 'alpha/nested/deeper/leaf.txt',
     'empty', 'omega', 'omega/hl-b.dat', 'omega/locked', 'top.txt']);
 });
@@ -114,8 +115,8 @@ test('pin: node count via flattenTree', { skip: SKIP_REASON }, async () => {
 test('pin: root totals', { skip: SKIP_REASON }, async () => {
   const { tree, paths, winnerPath } = await scanFixture();
   assert.equal(tree.size, alloc(paths.topFile) + alloc(paths.bigFile) + alloc(paths.midFile) + alloc(paths.deepFile)
-    + alloc(paths.leafFile) + fs.lstatSync(paths.symlink).size + alloc(winnerPath));
-  assert.equal(tree.files, 8);
+    + alloc(paths.upperFile) + alloc(paths.leafFile) + fs.lstatSync(paths.symlink).size + alloc(winnerPath));
+  assert.equal(tree.files, 9);
   assert.equal(tree.folders, 6);
   assert.equal(tree.isDir, true);
   assert.equal(tree.error, false);
@@ -127,8 +128,8 @@ test('pin: allocated totals', { skip: SKIP_REASON }, async () => {
     if (n.isDir) assert.equal(n.allocated, n.children.reduce((a, c) => a + c.allocated, 0), n.path);
   }
   assert.equal(tree.allocated, alloc(paths.topFile) + alloc(paths.bigFile) + alloc(paths.midFile) + alloc(paths.deepFile)
-    + alloc(paths.leafFile) + 4096 + alloc(winnerPath));
-  for (const f of [paths.topFile, paths.bigFile, paths.midFile, paths.deepFile, paths.leafFile, winnerPath]) {
+    + alloc(paths.upperFile) + alloc(paths.leafFile) + 4096 + alloc(winnerPath));
+  for (const f of [paths.topFile, paths.bigFile, paths.midFile, paths.deepFile, paths.upperFile, paths.leafFile, winnerPath]) {
     const node = flat.nodes.find((n) => n.path === f);
     assert.equal(node.allocated, alloc(f), f);
   }
@@ -139,7 +140,7 @@ test('pin: allocated totals', { skip: SKIP_REASON }, async () => {
 
 test('pin: per-directory files/folders', { skip: SKIP_REASON }, async () => {
   const { flat, byRel } = await scanFixture();
-  const want = { alpha: [6, 2], 'alpha/nested': [2, 1], 'alpha/nested/deeper': [1, 0], empty: [0, 0], omega: [1, 1], 'omega/locked': [0, 0] };
+  const want = { alpha: [7, 2], 'alpha/nested': [2, 1], 'alpha/nested/deeper': [1, 0], empty: [0, 0], omega: [1, 1], 'omega/locked': [0, 0] };
   for (const [k, v] of Object.entries(want)) assert.deepEqual([byRel[k].files, byRel[k].folders], v, k);
   for (const n of flat.nodes) {
     if (n.isDir) assert.equal(n.size, n.children.reduce((a, c) => a + c.size, 0), n.path);
@@ -156,9 +157,9 @@ test('pin: sort order of every directory', { skip: SKIP_REASON }, async () => {
   };
   const want = winner === 'alpha'
     ? { ...common, '.': [['alpha'], ['top.txt'], ['empty', 'omega']],
-        alpha: [['big.dat'], ['nested'], ['hl-a.dat'], ['mid.dat'], ['link-to-big']], omega: [['hl-b.dat', 'locked']] }
+        alpha: [['big.dat'], ['nested'], ['hl-a.dat'], ['mid.dat'], ['X.TXT'], ['link-to-big']], omega: [['hl-b.dat', 'locked']] }
     : { ...common, '.': [['alpha'], ['omega'], ['top.txt'], ['empty']],
-        alpha: [['big.dat'], ['nested'], ['mid.dat'], ['link-to-big'], ['hl-a.dat']], omega: [['hl-b.dat'], ['locked']] };
+        alpha: [['big.dat'], ['nested'], ['mid.dat'], ['X.TXT'], ['link-to-big'], ['hl-a.dat']], omega: [['hl-b.dat'], ['locked']] };
   for (const [k, v] of Object.entries(want)) assert.deepEqual(groups(byRel[k].children), v, k);
   assert.equal(Object.keys(want).length, flat.nodes.filter((n) => n.isDir).length);
   for (const n of flat.nodes) {
@@ -186,9 +187,13 @@ test('pin: ext and mtime come from the file system', { skip: SKIP_REASON }, asyn
   const { tree, byRel, paths, root } = await scanFixture();
   assert.equal(byRel['top.txt'].ext, 'txt');
   assert.equal(byRel['alpha/big.dat'].ext, 'dat');
+  assert.equal(byRel['alpha/X.TXT'].ext, 'txt');
   assert.equal(byRel['top.txt'].mtime, fs.lstatSync(paths.topFile).mtimeMs);
   assert.equal(tree.mtime, fs.lstatSync(root).mtimeMs);
   assert.equal(byRel['top.txt'].mtime, 1_000_000_000_000);
+  assert.equal(byRel['top.txt'].atime, fs.lstatSync(paths.topFile).atimeMs);
+  assert.equal(byRel['top.txt'].atime, 1_000_000_500_000);
+  assert.equal(byRel['top.txt'].birthtime, fs.lstatSync(paths.topFile).birthtimeMs);
   assert.equal(tree.mtime, 1_000_000_001_000);
 });
 
@@ -230,5 +235,5 @@ test('pin control: removing the symlink changes the node count', { skip: SKIP_RE
   const { paths } = buildFixtureTree(root);
   fs.rmSync(paths.symlink);
   const { res } = await runScan(root, 'pin-2');
-  assert.equal(res.nodeCount, 14);
+  assert.equal(res.nodeCount, 15);
 });

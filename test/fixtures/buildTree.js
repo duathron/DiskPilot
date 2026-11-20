@@ -16,7 +16,7 @@ function buildFixtureTree(rootDir) {
     topFile: p('top.txt'), bigFile: p('alpha', 'big.dat'), midFile: p('alpha', 'mid.dat'),
     deepFile: p('alpha', 'nested', 'deep.txt'), leafFile: p('alpha', 'nested', 'deeper', 'leaf.txt'),
     hardlinkA: p('alpha', 'hl-a.dat'), hardlinkB: p('omega', 'hl-b.dat'),
-    symlink: p('alpha', 'link-to-big'), lockedChild: p('omega', 'locked', 'x'),
+    upperFile: p('alpha', 'X.TXT'), symlink: p('alpha', 'link-to-big'), lockedChild: p('omega', 'locked', 'x'),
   };
   for (const d of [paths.alpha, paths.omega, paths.empty, paths.nested, paths.deeper, paths.locked]) {
     fs.mkdirSync(d, { recursive: true });
@@ -26,6 +26,7 @@ function buildFixtureTree(rootDir) {
   put(paths.bigFile, 16385);
   put(paths.midFile, 4097);
   put(paths.deepFile, 1);
+  put(paths.upperFile, 1);
   put(paths.leafFile, 8193);
   put(paths.hardlinkA, 8193);
   fs.linkSync(paths.hardlinkA, paths.hardlinkB);
