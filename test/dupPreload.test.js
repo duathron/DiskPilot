@@ -38,3 +38,9 @@ test('duplicate-search calls reach their channels with their arguments', () => {
   }
   assert.equal('findDuplicates' in api, false);
 });
+
+test('deleteItems forwards the options argument', () => {
+  calls.length = 0;
+  api.deleteItems(['/a'], { incompleteCount: 1 });
+  assert.deepEqual(calls, [['fs:deleteBatch', ['/a'], { incompleteCount: 1 }]]);
+});
