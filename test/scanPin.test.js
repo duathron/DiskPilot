@@ -68,6 +68,9 @@ function scanFixture() {
     cached = (async () => {
       const root = mkRoot();
       const { paths } = buildFixtureTree(root);
+      // distinct, old mtimes: ctime stays 'now', so mtime and ctime can be told apart
+      fs.utimesSync(paths.topFile, 1_000_000_000, 1_000_000_000);
+      fs.utimesSync(root, 1_000_000_001, 1_000_000_001);
       const scan = await runScan(root, 'pin-1');
       const rel = (n) => path.relative(root, n.path);
       const byRel = Object.fromEntries(scan.flat.nodes.map((n) => [rel(n) || '.', n]));
@@ -185,6 +188,8 @@ test('pin: ext and mtime come from the file system', { skip: SKIP_REASON }, asyn
   assert.equal(byRel['alpha/big.dat'].ext, 'dat');
   assert.equal(byRel['top.txt'].mtime, fs.lstatSync(paths.topFile).mtimeMs);
   assert.equal(tree.mtime, fs.lstatSync(root).mtimeMs);
+  assert.equal(byRel['top.txt'].mtime, 1_000_000_000_000);
+  assert.equal(tree.mtime, 1_000_000_001_000);
 });
 
 test('pin: symlink is recorded, not followed', { skip: SKIP_REASON }, async () => {
