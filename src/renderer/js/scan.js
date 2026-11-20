@@ -5,6 +5,7 @@ import { updateStatusBar } from './statusBar.js';
 import { rebuildRows, VS } from './tree.js';
 import { startScanView } from './chartNav.js';
 import { rebuildTree, countNodes } from './treeTransfer.js';
+import { PARTIAL_BANNER_TEXT } from './partial.js';
 
 // ── State visibility ──────────────────────────────────────────────────────────
 export function showState(s) {
@@ -16,6 +17,11 @@ export function showState(s) {
   if (el.featurePanel) el.featurePanel.style.display = s === 'panel' ? 'flex' : 'none';
   el.gridHeader.style.visibility   = s === 'tree'       ? 'visible' : 'hidden';
   if (el.filterBar) el.filterBar.classList.toggle('hidden', s !== 'tree' || !S.tree);
+  const showBanner = !!S.partial && !!S.tree && (s === 'tree' || s === 'chart' || s === 'panel');
+  if (el.partialBanner) {
+    el.partialBanner.classList.toggle('hidden', !showBanner);
+    if (showBanner) el.partialBanner.textContent = PARTIAL_BANNER_TEXT;
+  }
   // Track current view in state
   if (s === 'tree' || s === 'panel') S.currentView = s;
   // Sync view-toggle active state
