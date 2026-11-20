@@ -747,3 +747,81 @@ test('compare: after a compare the button reflects the selection', async () => {
   rows[0].kids['.snap-cb'].listeners.change({ target: { checked: true } });
   assert.equal(compare.disabled, false);
 });
+
+// ── P1: partial snapshots ────────────────────────────────────────────────────
+test('compareState: table', () => {
+  const L = [{ id: 'a' }, { id: 'b' }, { id: 'c', partial: true }, { id: 'd', partial: true }, { id: 'e', partial: false }];
+  const T = 'Partial scans cannot be compared';
+  assert.deepEqual(snaps.compareState(['a', 'b'], L, false), { disabled: false, title: '' });
+  assert.deepEqual(snaps.compareState(['a', 'c'], L, false), { disabled: true, title: T });
+  assert.deepEqual(snaps.compareState(['c', 'd'], L, false), { disabled: true, title: T });
+  assert.deepEqual(snaps.compareState(['a'], L, false), { disabled: true, title: '' });
+  assert.deepEqual(snaps.compareState(['a', 'b'], L, true), { disabled: true, title: '' });
+  assert.deepEqual(snaps.compareState(['a', 'e'], L, false), { disabled: false, title: '' });
+  assert.deepEqual(snaps.compareState(new Set(['a', 'b']), L, false), { disabled: false, title: '' });
+  assert.deepEqual(snaps.compareState(['a', 'c', 'x'], L, false), { disabled: true, title: T });
+});
+
+test('snapshot save: a partial tree is saved with partial:true', async () => {
+  reset();
+  const seen = [];
+  fakeDt({ saveSnapshotBegin: async (m) => { seen.push(m); return { ok: true, uploadId: 'U1' }; } });
+  const { click } = await clickSave();
+  S.partial = true;
+  await click();
+  assert.equal(seen[0].partial, true);
+  assert.equal(seen[0].rootPath, '/r');
+});
+
+test('snapshot save: a complete tree sends no partial key', async () => {
+  reset();
+  const seen = [];
+  fakeDt({ saveSnapshotBegin: async (m) => { seen.push(m); return { ok: true, uploadId: 'U1' }; } });
+  const { click } = await clickSave();
+  S.partial = false;
+  await click();
+  assert.equal('partial' in seen[0], false);
+  assert.deepEqual(Object.keys(seen[0]).sort(), ['nodeCount', 'rootPath']);
+});
+
+async function renderList(list) {
+  S.tree = sampleTree(); S.rootPath = '/r';
+  for (const k of Object.keys(buttons)) delete buttons[k];
+  const rows = [];
+  const realCreate = globalThis.document.createElement;
+  globalThis.document.createElement = () => { const r = makeRow(); rows.push(r); return r; };
+  try {
+    fakeDt({ listSnapshots: async () => ({ ok: true, list }) });
+    await snaps.renderSnapshotsPanel();
+    await new Promise(r => setImmediate(r));
+  } finally { globalThis.document.createElement = realCreate; }
+  return { rows, compare: buttons['snap-btn-compare'] };
+}
+const snapList3 = () => [
+  { id: 'snap-1', rootPath: '/r', savedAt: 1, totalSize: 1, files: 1, folders: 0 },
+  { id: 'snap-2', rootPath: '/r', savedAt: 2, totalSize: 1, files: 1, folders: 0 },
+  { id: 'snap-3', rootPath: '/r', savedAt: 3, totalSize: 1, files: 1, folders: 0, partial: true },
+];
+
+test('snapshot list: only partial snapshots carry the tag', async () => {
+  reset();
+  const { rows } = await renderList(snapList3());
+  assert.equal(rows.length, 3);
+  assert.match(rows[2].innerHTML, /snap-partial-tag/);
+  assert.doesNotMatch(rows[0].innerHTML, /snap-partial-tag/);
+  assert.doesNotMatch(rows[1].innerHTML, /snap-partial-tag/);
+});
+
+test('snapshot list: Compare is disabled when a selected snapshot is partial', async () => {
+  reset();
+  let r = await renderList(snapList3());
+  r.rows[0].kids['.snap-cb'].listeners.change({ target: { checked: true } });
+  r.rows[2].kids['.snap-cb'].listeners.change({ target: { checked: true } });
+  assert.equal(r.compare.disabled, true);
+  assert.equal(r.compare.title, 'Partial scans cannot be compared');
+  r = await renderList(snapList3());
+  r.rows[0].kids['.snap-cb'].listeners.change({ target: { checked: true } });
+  r.rows[1].kids['.snap-cb'].listeners.change({ target: { checked: true } });
+  assert.equal(r.compare.disabled, false);
+  assert.equal(r.compare.title, '');
+});
