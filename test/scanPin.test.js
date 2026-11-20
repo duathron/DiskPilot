@@ -2,11 +2,14 @@
 const test = require('node:test'); const assert = require('node:assert/strict');
 const fs = require('node:fs'); const os = require('node:os'); const path = require('node:path');
 const { buildFixtureTree, cleanupFixtureTree } = require('./fixtures/buildTree');
+const { loadScanner } = require('./helpers/loadScanner');
+const { rebuildTree, flattenTree } = require('../src/main/treeTransfer');
 const SKIP_REASON = process.platform === 'win32' ? 'win32: no chmod-000 / POSIX symlink semantics'
   : (typeof process.getuid === 'function' && process.getuid() === 0) ? 'root: chmod 000 does not block readdir' : false;
 const roots = [];
 const mkRoot = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'diskpilot-test-pin-')); roots.push(d); return d; };
-test.after(() => { for (const d of roots) cleanupFixtureTree(d); });
+const loaders = [];
+test.after(() => { for (const d of roots) cleanupFixtureTree(d); for (const l of loaders) l.cleanup(); });
 
 test('buildFixtureTree creates the notable entries', { skip: SKIP_REASON }, () => {
   const root = mkRoot();
@@ -45,4 +48,174 @@ test('cleanupFixtureTree removes a fixture containing an unreadable directory', 
   assert.throws(() => fs.rmSync(second, { recursive: true }));
   cleanupFixtureTree(second);
   assert.equal(fs.existsSync(second), false);
+});
+
+// ---- characterization pin of the current (finished) scan result ----
+async function runScan(root, scanId) {
+  const loader = loadScanner({});
+  loaders.push(loader);
+  const sender = loader.makeSender(1);
+  const res = await loader.call('fs:scan', sender, root, scanId);
+  const chunks = [];
+  for (let i = 0; i < res.chunkCount; i++) chunks.push(await loader.call('fs:scanChunk', sender, scanId, i));
+  const tree = rebuildTree(chunks);
+  return { res, tree, flat: flattenTree(tree) };
+}
+
+let cached = null;
+function scanFixture() {
+  if (!cached) {
+    cached = (async () => {
+      const root = mkRoot();
+      const { paths } = buildFixtureTree(root);
+      const scan = await runScan(root, 'pin-1');
+      const rel = (n) => path.relative(root, n.path);
+      const byRel = Object.fromEntries(scan.flat.nodes.map((n) => [rel(n) || '.', n]));
+      // the scanner descends in readdir order and keeps the first-seen inode
+      const winner = fs.readdirSync(root).find((n) => n === 'alpha' || n === 'omega');
+      const winnerPath = winner === 'alpha' ? paths.hardlinkA : paths.hardlinkB;
+      const loserPath = winner === 'alpha' ? paths.hardlinkB : paths.hardlinkA;
+      return { root, paths, ...scan, byRel, rel, winner, winnerPath, loserPath };
+    })();
+  }
+  return cached;
+}
+const alloc = (p) => fs.lstatSync(p).blocks * 512;
+function groups(children) {
+  const out = [];
+  let last = null;
+  for (const c of children) {
+    if (last !== null && c.size === last) out[out.length - 1].push(c.name);
+    else out.push([c.name]);
+    last = c.size;
+  }
+  return out.map((g) => g.sort());
+}
+
+test('pin: fs:scan reply scalar fields', { skip: SKIP_REASON }, async () => {
+  const { res } = await scanFixture();
+  assert.equal(res.ok, true);
+  assert.equal(res.scanId, 'pin-1');
+  assert.equal(res.nodeCount, 15);
+  assert.equal(res.chunkCount, 1);
+});
+
+test('pin: node count via flattenTree', { skip: SKIP_REASON }, async () => {
+  const { flat, byRel } = await scanFixture();
+  assert.equal(flat.nodes.length, 15);
+  assert.deepEqual(Object.keys(byRel).sort(), ['.', 'alpha', 'alpha/big.dat', 'alpha/hl-a.dat', 'alpha/link-to-big',
+    'alpha/mid.dat', 'alpha/nested', 'alpha/nested/deep.txt', 'alpha/nested/deeper', 'alpha/nested/deeper/leaf.txt',
+    'empty', 'omega', 'omega/hl-b.dat', 'omega/locked', 'top.txt']);
+});
+
+test('pin: root totals', { skip: SKIP_REASON }, async () => {
+  const { tree, paths, winnerPath } = await scanFixture();
+  assert.equal(tree.size, alloc(paths.topFile) + alloc(paths.bigFile) + alloc(paths.midFile) + alloc(paths.deepFile)
+    + alloc(paths.leafFile) + fs.lstatSync(paths.symlink).size + alloc(winnerPath));
+  assert.equal(tree.files, 8);
+  assert.equal(tree.folders, 6);
+  assert.equal(tree.isDir, true);
+  assert.equal(tree.error, false);
+});
+
+test('pin: allocated totals', { skip: SKIP_REASON }, async () => {
+  const { tree, flat, paths, byRel, winnerPath, loserPath } = await scanFixture();
+  for (const n of flat.nodes) {
+    if (n.isDir) assert.equal(n.allocated, n.children.reduce((a, c) => a + c.allocated, 0), n.path);
+  }
+  assert.equal(tree.allocated, alloc(paths.topFile) + alloc(paths.bigFile) + alloc(paths.midFile) + alloc(paths.deepFile)
+    + alloc(paths.leafFile) + 4096 + alloc(winnerPath));
+  for (const f of [paths.topFile, paths.bigFile, paths.midFile, paths.deepFile, paths.leafFile, winnerPath]) {
+    const node = flat.nodes.find((n) => n.path === f);
+    assert.equal(node.allocated, alloc(f), f);
+  }
+  assert.equal(byRel['alpha/link-to-big'].allocated, 4096);
+  assert.equal(flat.nodes.find((n) => n.path === loserPath).allocated, 0);
+  assert.equal(byRel['omega/locked'].allocated, 0);
+});
+
+test('pin: per-directory files/folders', { skip: SKIP_REASON }, async () => {
+  const { flat, byRel } = await scanFixture();
+  const want = { alpha: [6, 2], 'alpha/nested': [2, 1], 'alpha/nested/deeper': [1, 0], empty: [0, 0], omega: [1, 1], 'omega/locked': [0, 0] };
+  for (const [k, v] of Object.entries(want)) assert.deepEqual([byRel[k].files, byRel[k].folders], v, k);
+  for (const n of flat.nodes) {
+    if (n.isDir) assert.equal(n.size, n.children.reduce((a, c) => a + c.size, 0), n.path);
+  }
+});
+
+test('pin: sort order of every directory', { skip: SKIP_REASON }, async () => {
+  const { flat, byRel, winner } = await scanFixture();
+  const common = {
+    'alpha/nested': [['deeper'], ['deep.txt']],
+    'alpha/nested/deeper': [['leaf.txt']],
+    empty: [],
+    'omega/locked': [],
+  };
+  const want = winner === 'alpha'
+    ? { ...common, '.': [['alpha'], ['top.txt'], ['empty', 'omega']],
+        alpha: [['big.dat'], ['nested'], ['hl-a.dat'], ['mid.dat'], ['link-to-big']], omega: [['hl-b.dat', 'locked']] }
+    : { ...common, '.': [['alpha'], ['omega'], ['top.txt'], ['empty']],
+        alpha: [['big.dat'], ['nested'], ['mid.dat'], ['link-to-big'], ['hl-a.dat']], omega: [['hl-b.dat'], ['locked']] };
+  for (const [k, v] of Object.entries(want)) assert.deepEqual(groups(byRel[k].children), v, k);
+  assert.equal(Object.keys(want).length, flat.nodes.filter((n) => n.isDir).length);
+  for (const n of flat.nodes) {
+    if (!n.isDir) continue;
+    for (let i = 1; i < n.children.length; i++) assert.ok(n.children[i - 1].size >= n.children[i].size, n.path);
+  }
+});
+
+test('pin: hardlink pair keeps the size on the first-visited path only', { skip: SKIP_REASON }, async () => {
+  const { flat, winnerPath, loserPath } = await scanFixture();
+  const w = flat.nodes.find((n) => n.path === winnerPath);
+  const l = flat.nodes.find((n) => n.path === loserPath);
+  assert.equal(w.size, alloc(winnerPath));
+  assert.ok(w.size > 0);
+  assert.equal(w.files, 1);
+  assert.equal('isDuplicate' in w, false);
+  assert.equal(l.size, 0);
+  assert.equal(l.allocated, 0);
+  assert.equal(l.files, 1);
+  assert.equal(l.isDuplicate, true);
+  assert.equal(l.ext, '');
+});
+
+test('pin: symlink is recorded, not followed', { skip: SKIP_REASON }, async () => {
+  const { byRel, paths } = await scanFixture();
+  const n = byRel['alpha/link-to-big'];
+  assert.equal(n.isSymlink, true);
+  assert.equal(n.size, fs.lstatSync(paths.symlink).size);
+  assert.equal(n.size, 7);
+  assert.equal(n.files, 1);
+  assert.equal(n.isDir, false);
+  assert.equal(n.children, null);
+});
+
+test('pin: unreadable directory is an error node', { skip: SKIP_REASON }, async () => {
+  const { byRel } = await scanFixture();
+  const n = byRel['omega/locked'];
+  assert.equal(n.error, true);
+  assert.equal(n.isDir, true);
+  assert.deepEqual(n.children, []);
+  assert.equal(n.size, 0);
+});
+
+test('pin: finished scan carries no partial/incomplete marks and the exact key set', { skip: SKIP_REASON }, async () => {
+  const { tree, flat, byRel, winner, loserPath } = await scanFixture();
+  for (const n of flat.nodes) assert.equal('incomplete' in n, false, n.path);
+  assert.equal('partial' in tree, false);
+  const base = ['allocated', 'atime', 'birthtime', 'children', 'error', 'ext', 'files', 'folders', 'isDir', 'mtime', 'name', 'path', 'size'];
+  assert.deepEqual(Object.keys(byRel['top.txt']).sort(), base);
+  assert.deepEqual(Object.keys(byRel.empty).sort(), base);
+  assert.deepEqual(Object.keys(byRel['alpha/link-to-big']).sort(), [...base, 'isSymlink'].sort());
+  const dup = flat.nodes.find((n) => n.path === loserPath);
+  assert.ok(winner);
+  assert.deepEqual(Object.keys(dup).sort(), [...base, 'isDuplicate'].sort());
+});
+
+test('pin control: removing the symlink changes the node count', { skip: SKIP_REASON }, async () => {
+  const root = mkRoot();
+  const { paths } = buildFixtureTree(root);
+  fs.rmSync(paths.symlink);
+  const { res } = await runScan(root, 'pin-2');
+  assert.equal(res.nodeCount, 14);
 });
