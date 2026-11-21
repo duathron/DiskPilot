@@ -1200,7 +1200,8 @@ test('progress: poll.stop() is safe', async () => {
   const loop = scan.pollLoop(p3);
   await tick(5);
   assert.doesNotThrow(() => p3.stop());
-  await loop;
+  const ended = await Promise.race([loop.then(() => true), tick(1000).then(() => false)]);
+  assert.equal(ended, true);
   assert.ok(Date.now() - t0 < 200, `loop ended after ${Date.now() - t0} ms`);
   S.scanning = false;
 });
@@ -1478,4 +1479,15 @@ test('progress: the loop runs only while the poll is live, before and after the 
     assert.deepEqual([name, sleeps, calls], [name, 1, 0]);
   }
   S.scanning = false;
+});
+
+test('progress: the bar holds its percentage between snapshots (the previous view is passed on)', () => {
+  reset(); fakeDt(); fakeBar();
+  scanningNow();
+  const poll = scan.createPoll('P');
+  scan.applySnapshot(poll, reply(1, { items: 120, count: { state: 'done', items: 200 } }));
+  assert.equal(el.scanProgressBar.style.width, '60%');
+  scan.applySnapshot(poll, reply(2, { items: 100, count: { state: 'done', items: 200 } }));
+  assert.equal(el.scanProgressBar.style.width, '60%');
+  assert.equal(poll.prev.pct, 60);
 });

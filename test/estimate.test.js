@@ -74,3 +74,20 @@ test('estimate: real fs smoke', { skip: process.platform === 'win32' }, async ()
   assert.equal(r.kind, 'volume');
   assert.ok(r.bytes > 0);
 });
+
+test('estimate: statfs and lstat are asked about the resolved path and its parent', async () => {
+  const statfsArgs = [];
+  const lstatArgs = [];
+  const deps = {
+    statfs: async (p) => { statfsArgs.push(p); return STAT; },
+    lstat: async (p) => { lstatArgs.push(p); return { dev: p === '/Volumes/X' ? 2 : 1 }; },
+  };
+  const asked = [];
+  const spyStore = { get: (p) => { asked.push(p); return null; } };
+  assert.deepEqual(await resolveEstimate('/Volumes/X/', spyStore, deps), { kind: 'volume', bytes: 60 * 4096 });
+  assert.deepEqual(asked, ['/Volumes/X/']);
+  assert.deepEqual(statfsArgs, ['/Volumes/X']);
+  assert.deepEqual(lstatArgs, ['/Volumes/X', '/Volumes']);
+  assert.deepEqual(await resolveEstimate('/', spyStore, deps), { kind: 'volume', bytes: 60 * 4096 });
+  assert.deepEqual(statfsArgs, ['/Volumes/X', '/']);
+});

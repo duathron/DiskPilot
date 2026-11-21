@@ -45,7 +45,6 @@ function startCount(rootPath, onUpdate, opts) {
     if (msg.failed) { fail(); return; }
     if (msg.done) {
       settled = true;
-      lastItems = msg.items;
       emit({ state: 'done', items: msg.items });
       return;
     }
