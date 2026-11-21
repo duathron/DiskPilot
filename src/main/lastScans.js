@@ -40,7 +40,7 @@ function createLastScans(filePath, opts) {
     if (map) return;
     map = new Map();
     let fd = null;
-    let text = '';
+    let text;
     try {
       fd = fs.openSync(filePath, READ_FLAGS);
       const st = fs.fstatSync(fd);

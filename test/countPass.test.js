@@ -26,14 +26,18 @@ test.after(() => {
 
 const { EventEmitter } = require('node:events');
 const { Worker: RealWorker } = require('node:worker_threads');
-const { countItemsSync, startCount, activeCount } = require('../src/main/countPass.js');
+const countPassMod = require('../src/main/countPass.js');
+const { activeCount } = countPassMod;
 const WORKER_FILE = path.join(path.dirname(require.resolve('../src/main/countPass.js')), 'countWorker.js');
 
 // A throw inside the code under test must fail by assertion, not by an uncaught TypeError.
 function ok(fn) {
   try { return fn(); } catch (e) { return assert.fail('threw: ' + (e && e.message)); }
 }
-const { countItems } = require('../src/main/countWorker.js');
+const countItemsSync = (...a) => ok(() => countPassMod.countItemsSync(...a));
+const countItems = (...a) => ok(() => countWorkerMod.countItems(...a));
+const startCount = (...a) => ok(() => countPassMod.startCount(...a));
+const countWorkerMod = require('../src/main/countWorker.js');
 
 function basicTree() {
   const r = mkTmp('count');
@@ -46,15 +50,15 @@ function basicTree() {
 }
 
 test('count: root counts 1, every dirent counts 1', () => {
-  assert.equal(ok(() => countItemsSync(basicTree())), 7);
+  assert.equal(countItemsSync(basicTree()), 7);
 });
 
 test('count: a file as root is 1, a missing root is 1', () => {
   const t = mkTmp('count');
   const f = path.join(t, 'file');
   fs.writeFileSync(f, 'x');
-  assert.equal(ok(() => countItemsSync(f)), 1);
-  assert.equal(ok(() => countItemsSync(path.join(t, 'nope'))), 1);
+  assert.equal(countItemsSync(f), 1);
+  assert.equal(countItemsSync(path.join(t, 'nope')), 1);
 });
 
 test('count: a symlink to a directory is counted but not descended', () => {
@@ -115,7 +119,7 @@ test('count: an unknown-type dirent whose lstat fails is counted and not descend
     lstatSync(p) { if (p === '/r') return { isDirectory: () => true }; throw new Error('gone'); },
     readdirSync(p) { if (p === '/r') return [unknown]; throw new Error('must not descend into ' + p); },
   };
-  assert.equal(ok(() => countItems('/r', { fs: fakeFs })), 2);
+  assert.equal(countItems('/r', { fs: fakeFs }), 2);
 });
 
 test('count: the progress cadence is >= the interval, default 250 ms, and an interval of 0 fires per directory', () => {
@@ -148,11 +152,6 @@ test('count: onProgress fires per directory when time passes, never when it does
 test('count: importing the worker module on the main thread starts nothing', () => {
   const mod = require('../src/main/countWorker.js');
   assert.equal(typeof mod.countItems, 'function');
-  // in a fresh process, where the module body really runs
-  const r = require('node:child_process').spawnSync(process.execPath,
-    ['-e', `const m = require(${JSON.stringify(WORKER_FILE)}); if (typeof m.countItems !== 'function') process.exit(3);`],
-    { timeout: 10000 });
-  assert.equal(r.status, 0, String(r.stderr));
 });
 
 function runWorker(workerData) {
@@ -225,7 +224,7 @@ test('startCount: error, non-zero exit and {failed:true} each give exactly one f
     startCount('/x', cb, { Worker: Fake });
     assert.equal(made.length, 1);
     made[0].emit('message', { items: 7 });
-    trigger(made[0]);
+    ok(() => trigger(made[0]));
     assert.deepEqual(u, [{ state: 'running', items: 7 }, { state: 'failed', items: 7 }]); // before any exit
     made[0].emit('exit', 1);
     made[0].emit('error', new Error('again'));

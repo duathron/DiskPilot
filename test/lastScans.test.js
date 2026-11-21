@@ -16,11 +16,15 @@ test.after(() => {
   for (const d of tmpDirs) { try { fs.rmSync(d, { recursive: true, force: true }); } catch (_) {} }
 });
 
-const { createLastScans } = require('../src/main/lastScans.js');
+const lastScansMod = require('../src/main/lastScans.js');
 
 // A throw inside the code under test must fail by assertion, not by an uncaught TypeError.
 function ok(fn) {
   try { return fn(); } catch (e) { return assert.fail('threw: ' + (e && e.message)); }
+}
+function createLastScans(f, o) {
+  const s = ok(() => lastScansMod.createLastScans(f, o));
+  return { get: (p) => ok(() => s.get(p)), put: (p, e) => ok(() => s.put(p, e)) };
 }
 const E = (n, date) => ({ size: n, items: n + 1, date: date === undefined ? 1000 + n : date });
 const fileIn = (dir) => path.join(dir, 'lastScans.json');
@@ -293,4 +297,29 @@ test('lastScans: an unwritable directory makes put return false but get still wo
   const s = createLastScans(path.join(blocker, 'sub', 'lastScans.json'));
   assert.equal(s.put('/a', E(1)), false);
   assert.deepEqual(s.get('/a'), E(1));
+});
+
+test('lastScans: eviction goes by date, not by insertion order', () => {
+  const f = fileIn(mkTmp());
+  const s = createLastScans(f, { max: 2 });
+  s.put('/a', { size: 1, items: 1, date: 30 });
+  s.put('/b', { size: 1, items: 1, date: 10 });
+  s.put('/c', { size: 1, items: 1, date: 20 });
+  assert.equal(s.get('/b'), null);
+  assert.ok(s.get('/a'));
+  assert.ok(s.get('/c'));
+  s.put('/d', { size: 1, items: 1, date: 5 });   // older than all: it is the one to go
+  assert.equal(s.get('/d'), null);
+  assert.ok(s.get('/a') && s.get('/c'));
+});
+
+test('lastScans: a file with more than the cap is trimmed on load, before any put', () => {
+  const f = fileIn(mkTmp());
+  const o = {};
+  for (let i = 0; i < 9; i++) o['/k' + ((i * 5) % 9)] = { size: 1, items: 1, date: 100 + ((i * 5) % 9) };  // not in date order
+  fs.writeFileSync(f, JSON.stringify(o));
+  const s = createLastScans(f, { max: 3 });
+  assert.equal(s.get('/k0'), null);
+  assert.equal(s.get('/k5'), null);
+  for (const k of ['/k6', '/k7', '/k8']) assert.ok(s.get(k), k);
 });

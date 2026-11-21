@@ -1192,14 +1192,14 @@ test('progress: poll.stop() is safe', async () => {
   scanningNow('x');
   const p2 = scan.createPoll('x');
   let sleeps = 0;
-  await scan.pollLoop(p2, { sleep: async () => { sleeps++; p2.stop(); }, now: Date.now });
+  await scan.pollLoop(p2, { sleep: async () => { sleeps++; assert.doesNotThrow(() => p2.stop()); }, now: Date.now });
   assert.equal(sleeps, 1);
   // stop() while the default sleep is pending ends it at once
   const p3 = scan.createPoll('x');
   const t0 = Date.now();
   const loop = scan.pollLoop(p3);
   await tick(5);
-  p3.stop();
+  assert.doesNotThrow(() => p3.stop());
   await loop;
   assert.ok(Date.now() - t0 < 200, `loop ended after ${Date.now() - t0} ms`);
   S.scanning = false;
