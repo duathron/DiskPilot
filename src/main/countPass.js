@@ -36,12 +36,12 @@ function startCount(rootPath, onUpdate, opts) {
     worker = new WorkerCtor(workerFile, { workerData: { countRoot: rootPath } });
   } catch (_) {
     fail();
-    return { stop() { stopped = true; } };
+    return { stop() {} };
   }
   live.add(worker);
 
   worker.on('message', (msg) => {
-    if (!msg || stopped || settled) return;
+    if (!msg || settled) return; // after stop() emit() is silent
     if (msg.failed) { fail(); return; }
     if (msg.done) {
       settled = true;
@@ -52,7 +52,7 @@ function startCount(rootPath, onUpdate, opts) {
     lastItems = msg.items;
     emit({ state: 'running', items: msg.items });
   });
-  worker.on('error', () => fail());
+  worker.on('error', fail);
   worker.on('exit', () => {
     live.delete(worker);
     fail();
@@ -63,10 +63,7 @@ function startCount(rootPath, onUpdate, opts) {
       if (stopped) return;
       stopped = true;
       live.delete(worker);
-      try {
-        const r = worker.terminate();
-        if (r && typeof r.catch === 'function') r.catch(() => {});
-      } catch (_) {}
+      try { Promise.resolve(worker.terminate()).catch(() => {}); } catch (_) {}
     },
   };
 }

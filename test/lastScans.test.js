@@ -17,6 +17,11 @@ test.after(() => {
 });
 
 const { createLastScans } = require('../src/main/lastScans.js');
+
+// A throw inside the code under test must fail by assertion, not by an uncaught TypeError.
+function ok(fn) {
+  try { return fn(); } catch (e) { return assert.fail('threw: ' + (e && e.message)); }
+}
 const E = (n, date) => ({ size: n, items: n + 1, date: date === undefined ? 1000 + n : date });
 const fileIn = (dir) => path.join(dir, 'lastScans.json');
 const onDisk = (f) => JSON.parse(fs.readFileSync(f, 'utf8'));
@@ -135,8 +140,8 @@ test('lastScans: a corrupt file (not JSON, empty file, array, null, number) is t
     const f = fileIn(mkTmp());
     fs.writeFileSync(f, text);
     const s = createLastScans(f);
-    assert.equal(s.get('/a'), null);
-    assert.equal(s.put('/a', E(1)), true);
+    assert.equal(ok(() => s.get('/a')), null);
+    assert.equal(ok(() => s.put('/a', E(1))), true);
     assert.deepEqual(Object.keys(onDisk(f)), [path.resolve('/a')]);
   }
 });
@@ -152,10 +157,75 @@ test('lastScans: invalid entries are dropped on load', () => {
     '/f': { size: 1, items: -2, date: 1 },
     '/g': { size: 1, items: 1, date: 'x' },
     '/h': { size: 1, items: 1 },
+    '/n': null,
+    '/z': { size: 0, items: 0, date: 0 },
   }));
+  const s = ok(() => createLastScans(f));
+  assert.deepEqual(ok(() => s.get('/a')), { size: 1, items: 2, date: 3 });
+  for (const k of ['/b', '/c', '/d', '/e', '/f', '/g', '/h', '/n']) assert.equal(s.get(k), null, k);
+  assert.deepEqual(s.get('/z'), { size: 0, items: 0, date: 0 }); // zero is a valid size, item count and date
+});
+
+test('lastScans: a top-level array is empty even when its elements look valid', () => {
+  const f = fileIn(mkTmp());
+  fs.writeFileSync(f, JSON.stringify([{ size: 1, items: 1, date: 1 }]));
   const s = createLastScans(f);
-  assert.deepEqual(s.get('/a'), { size: 1, items: 2, date: 3 });
-  for (const k of ['/b', '/c', '/d', '/e', '/f', '/g', '/h']) assert.equal(s.get(k), null, k);
+  assert.equal(s.put('/a', E(1)), true);
+  assert.deepEqual(Object.keys(onDisk(f)), [path.resolve('/a')]);
+});
+
+test('lastScans: a file of exactly 4 MiB loads, one byte more does not', () => {
+  const MAX = 4 * 1024 * 1024;
+  const body = JSON.stringify({ [path.resolve('/a')]: E(1) });
+  const exact = fileIn(mkTmp());
+  fs.writeFileSync(exact, body + ' '.repeat(MAX - body.length));
+  assert.equal(fs.statSync(exact).size, MAX);
+  assert.deepEqual(createLastScans(exact).get('/a'), E(1));
+  const over = fileIn(mkTmp());
+  fs.writeFileSync(over, body + ' '.repeat(MAX - body.length + 1));
+  assert.equal(createLastScans(over).get('/a'), null);
+});
+
+test('lastScans: the read opens with O_RDONLY|O_NOFOLLOW|O_NONBLOCK and every opened descriptor is closed once', () => {
+  const c = fs.constants;
+  const want = c.O_RDONLY | (c.O_NOFOLLOW || 0) | (c.O_NONBLOCK || 0);
+  const f = fileIn(mkTmp());
+  createLastScans(f).put('/a', E(1));
+  const log = [];
+  const spy = {
+    ...fs,
+    openSync(p, flags, mode) { const fd = fs.openSync(p, flags, mode); log.push(['open', p, flags, fd]); return fd; },
+    closeSync(fd) { log.push(['close', fd]); return fs.closeSync(fd); },
+  };
+  const s = createLastScans(f, { fs: spy });
+  assert.deepEqual(s.get('/a'), E(1));
+  assert.deepEqual(log.map((l) => l[0]), ['open', 'close']);
+  assert.equal(log[0][1], f);
+  assert.equal(log[0][2], want);
+  assert.equal(log[1][1], log[0][3]);
+  // a file that cannot be opened closes nothing
+  log.length = 0;
+  createLastScans(fileIn(mkTmp()), { fs: spy }).get('/a');
+  assert.deepEqual(log, []);
+});
+
+test('lastScans: a put closes its temp file once on success and once on a failed write; no close when it never opened', () => {
+  const closes = (overrides) => {
+    const log = [];
+    const spy = { ...fs, closeSync(fd) { log.push(fd); return fs.closeSync(fd); }, ...overrides };
+    const s = createLastScans(fileIn(mkTmp()), { fs: spy });
+    s.get('/warm'); // the load of a missing file closes nothing
+    log.length = 0;
+    const res = s.put('/a', E(1));
+    return { res, closed: log.length };
+  };
+  assert.deepEqual(closes({}), { res: true, closed: 1 });
+  assert.deepEqual(closes({ writeSync() { throw new Error('disk full'); } }), { res: false, closed: 1 });
+  assert.deepEqual(closes({ renameSync() { throw new Error('rename'); } }), { res: false, closed: 1 });
+  assert.deepEqual(closes({ mkdirSync() { throw new Error('mkdir'); } }), { res: false, closed: 0 });
+  assert.deepEqual(closes({ openSync() { throw new Error('open'); } }), { res: false, closed: 0 });
+  // a close that throws does not turn a failed write into an exception
+  assert.equal(closes({ writeSync() { throw new Error('x'); }, closeSync() { throw new Error('y'); } }).res, false);
 });
 
 test('lastScans: a __proto__ entry from disk round-trips as a plain key', () => {

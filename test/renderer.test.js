@@ -1186,7 +1186,7 @@ test('progress: applySnapshot does not touch bar, label or path while S.stopping
 test('progress: poll.stop() is safe', async () => {
   reset(); fakeDt();
   const poll = scan.createPoll('x');
-  poll.stop(); poll.stop();
+  assert.doesNotThrow(() => { poll.stop(); poll.stop(); });
   assert.equal(poll.stopped, true);
   // an injected sleep that ignores the poll: the loop ends after stop() and the next check
   scanningNow('x');
@@ -1205,7 +1205,7 @@ test('progress: poll.stop() is safe', async () => {
   S.scanning = false;
 });
 
-for (const variant of ['finished', 'failed', 'superseded']) {
+for (const variant of ['finished', 'failed', 'superseded', 'rejected']) {
   test(`progress: when triggerScan leaves the scan (${variant}) no poll timer remains`, async () => {
     reset();
     let snapshots = 0;
@@ -1214,6 +1214,7 @@ for (const variant of ['finished', 'failed', 'superseded']) {
       finished: {},
       failed: { scan: async () => ({ ok: false, error: 'x' }) },
       superseded: { scan: async () => { S.scanId = 'someone-else'; return { ok: false, cancelled: true }; } },
+      rejected: { scan: async () => { throw new Error('boom'); } },
     }[variant];
     fakeDt({ ...base, scanSnapshot: async () => { snapshots++; return reply(snapshots); } });
     fakeBar();
@@ -1426,4 +1427,55 @@ test('scan: the old progress listener, ETA and log10 bar are gone', () => {
   assert.equal(read('src/renderer/js/elements.js').includes('scanEta'), false);
   assert.equal(read('src/renderer/css/states.css').includes('scan-eta'), false);
   assert.ok(read('src/renderer/index.html').includes('id="scan-notice"'));
+});
+
+test('progress: applySnapshot measures elapsed time from S.scanStart to the given now', () => {
+  reset(); fakeDt(); fakeBar();
+  scanningNow();
+  const run = (elapsed) => {
+    S.scanStart = 1000;
+    const poll = scan.createPoll('P');
+    scan.applySnapshot(poll, reply(1, { items: 250, count: { state: 'running', items: 0 }, estimate: { kind: 'last', items: 1000, date: 1 } }), 1000 + elapsed);
+    return poll.prev.mode;
+  };
+  assert.equal(run(4999), 'activity');
+  assert.equal(run(5000), 'estimate');
+});
+
+test('progress: the default sleep waits POLL_GAP_MS between requests', async () => {
+  reset(); scanningNow();
+  const times = [];
+  fakeDt({ scanSnapshot: async (id, seq) => { times.push(Date.now()); return seq === 3 ? { seq, done: true } : reply(seq); } });
+  fakeBar();
+  const t0 = Date.now();
+  await scan.pollLoop(scan.createPoll('P'));
+  assert.equal(times.length, 3);
+  assert.ok(times[0] - t0 >= scan.POLL_GAP_MS - 20, `first request after ${times[0] - t0} ms`);
+  for (let i = 1; i < times.length; i++) assert.ok(times[i] - times[i - 1] >= scan.POLL_GAP_MS - 20, `gap ${times[i] - times[i - 1]} ms`);
+  S.scanning = false;
+});
+
+test('progress: the loop runs only while the poll is live, before and after the sleep', async () => {
+  const ways = {
+    stopped: (poll) => poll.stop(),
+    notScanning: () => { S.scanning = false; },
+    otherScan: () => { S.scanId = 'other'; },
+  };
+  for (const [name, breakIt] of Object.entries(ways)) {
+    // broken before the loop starts: no sleep, no request
+    reset(); scanningNow();
+    let sleeps = 0, calls = 0;
+    fakeDt({ scanSnapshot: async () => { calls++; return reply(1); } }); fakeBar();
+    let poll = scan.createPoll('P');
+    breakIt(poll);
+    await scan.pollLoop(poll, { sleep: async () => { sleeps++; } });
+    assert.deepEqual([name, sleeps, calls], [name, 0, 0]);
+    // broken during the sleep: one sleep, no request
+    reset(); scanningNow(); sleeps = 0; calls = 0;
+    fakeDt({ scanSnapshot: async () => { calls++; return reply(1); } }); fakeBar();
+    poll = scan.createPoll('P');
+    await scan.pollLoop(poll, { sleep: async () => { sleeps++; breakIt(poll); } });
+    assert.deepEqual([name, sleeps, calls], [name, 1, 0]);
+  }
+  S.scanning = false;
 });

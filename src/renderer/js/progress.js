@@ -10,7 +10,7 @@ import { fmt, fmtDate } from './format.js';
 const ESTIMATE_AFTER_MS = 5000;
 const PCT_CAP = 99;
 
-const num = (v) => (Number.isFinite(v) && v >= 0 ? v : 0);
+const num = (v) => (Number.isFinite(v) ? Math.max(v, 0) : 0);
 const N = (x) => x.toLocaleString('en-US');
 
 function held(prev, mode, pct) {

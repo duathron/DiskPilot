@@ -4,15 +4,12 @@
 const fs = require('fs');
 const path = require('path');
 
+// An lstat error propagates to resolveEstimate, which answers null.
 async function isVolumeRoot(r, lstat) {
   if (path.parse(r).root === r) return true;
-  try {
-    const here = await lstat(r);
-    const parent = await lstat(path.dirname(r));
-    return here.dev !== parent.dev;
-  } catch (_) {
-    return false;
-  }
+  const here = await lstat(r);
+  const parent = await lstat(path.dirname(r));
+  return here.dev !== parent.dev;
 }
 
 // Never rejects. Returns null, {kind:'last', items, bytes, date} or {kind:'volume', bytes}.

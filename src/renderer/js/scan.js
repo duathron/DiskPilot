@@ -231,7 +231,7 @@ export function createPoll(scanId) {
     scanId, lastSeq: 0, prev: null, stopped: false, timer: null, wake: null,
     stop() {
       poll.stopped = true;
-      if (poll.timer !== null) clearTimeout(poll.timer);
+      clearTimeout(poll.timer);
       if (typeof poll.wake === 'function') poll.wake();
     },
   };
@@ -259,17 +259,17 @@ export function applySnapshot(poll, reply, now = Date.now()) {
 
 const defaultDeps = {
   sleep: (ms, poll) => new Promise((r) => { poll.wake = r; poll.timer = setTimeout(r, ms); }),
-  now: () => Date.now(),
 };
 
 export async function pollLoop(poll, deps = defaultDeps) {
+  const live = () => !poll.stopped && S.scanning && S.scanId === poll.scanId;
   let seq = 0;
-  while (!poll.stopped && S.scanning && S.scanId === poll.scanId) {
+  while (live()) {
     await deps.sleep(POLL_GAP_MS, poll);
-    if (poll.stopped || !S.scanning || S.scanId !== poll.scanId) break;
+    if (!live()) break;
     let reply = null;
-    try { reply = await window.dt.scanSnapshot(poll.scanId, ++seq); } catch (_) { continue; }
-    applySnapshot(poll, reply, deps.now());
+    try { reply = await window.dt.scanSnapshot(poll.scanId, ++seq); } catch (_) {}
+    applySnapshot(poll, reply);
     if (reply && (reply.done || reply.stale)) break;
   }
 }

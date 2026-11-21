@@ -27,6 +27,12 @@ test.after(() => {
 const { EventEmitter } = require('node:events');
 const { Worker: RealWorker } = require('node:worker_threads');
 const { countItemsSync, startCount, activeCount } = require('../src/main/countPass.js');
+const WORKER_FILE = path.join(path.dirname(require.resolve('../src/main/countPass.js')), 'countWorker.js');
+
+// A throw inside the code under test must fail by assertion, not by an uncaught TypeError.
+function ok(fn) {
+  try { return fn(); } catch (e) { return assert.fail('threw: ' + (e && e.message)); }
+}
 const { countItems } = require('../src/main/countWorker.js');
 
 function basicTree() {
@@ -40,15 +46,15 @@ function basicTree() {
 }
 
 test('count: root counts 1, every dirent counts 1', () => {
-  assert.equal(countItemsSync(basicTree()), 7);
+  assert.equal(ok(() => countItemsSync(basicTree())), 7);
 });
 
 test('count: a file as root is 1, a missing root is 1', () => {
   const t = mkTmp('count');
   const f = path.join(t, 'file');
   fs.writeFileSync(f, 'x');
-  assert.equal(countItemsSync(f), 1);
-  assert.equal(countItemsSync(path.join(t, 'nope')), 1);
+  assert.equal(ok(() => countItemsSync(f)), 1);
+  assert.equal(ok(() => countItemsSync(path.join(t, 'nope'))), 1);
 });
 
 test('count: a symlink to a directory is counted but not descended', () => {
@@ -58,6 +64,14 @@ test('count: a symlink to a directory is counted but not descended', () => {
   fs.writeFileSync(path.join(r, 'real', 'y'), '1');
   fs.symlinkSync(path.join(r, 'real'), path.join(r, 'link'));
   assert.equal(countItemsSync(r), 5);
+});
+
+test('count: a symlink as the root is 1 and not followed', () => {
+  const r = mkTmp('count');
+  fs.mkdirSync(path.join(r, 'real'));
+  fs.writeFileSync(path.join(r, 'real', 'x'), '1');
+  fs.symlinkSync(path.join(r, 'real'), path.join(r, 'link'));
+  assert.equal(countItemsSync(path.join(r, 'link')), 1);
 });
 
 test('count: a symlink cycle terminates', () => {
@@ -94,6 +108,29 @@ test('count: a dirent of unknown type gets one lstatSync and is descended if a d
   assert.deepEqual(lstats, ['/r', '/r/u']);
 });
 
+test('count: an unknown-type dirent whose lstat fails is counted and not descended', () => {
+  const unknown = { name: 'u', isFile: () => false, isDirectory: () => false, isSymbolicLink: () => false,
+    isBlockDevice: () => false, isCharacterDevice: () => false, isFIFO: () => false, isSocket: () => false };
+  const fakeFs = {
+    lstatSync(p) { if (p === '/r') return { isDirectory: () => true }; throw new Error('gone'); },
+    readdirSync(p) { if (p === '/r') return [unknown]; throw new Error('must not descend into ' + p); },
+  };
+  assert.equal(ok(() => countItems('/r', { fs: fakeFs })), 2);
+});
+
+test('count: the progress cadence is >= the interval, default 250 ms, and an interval of 0 fires per directory', () => {
+  const r = basicTree();
+  const run = (opts) => { let calls = 0; countItems(r, { ...opts, onProgress: () => { calls++; } }); return calls; };
+  // clock: 0 for the start value, then a fixed reading
+  const after = (reading) => { let n = 0; return () => (n++ === 0 ? 0 : reading); };
+  assert.equal(run({ now: after(250) }), 1);                       // exactly the default interval counts (once, then the start value moves)
+  assert.equal(run({ now: after(249) }), 0);                       // just under it does not
+  assert.equal(run({ now: () => 1e6 }), 0);                        // constant time: no progress
+  assert.equal(run({ now: () => 5, intervalMs: 0 }), 4);           // an explicit 0 is honoured, not replaced by the default
+  assert.equal(run({ now: after(4999), intervalMs: 5000 }), 0);
+  assert.equal(run({ now: after(5000), intervalMs: 5000 }), 1);
+});
+
 test('count: onProgress fires per directory when time passes, never when it does not', () => {
   const r = basicTree();
   let calls = 0;
@@ -111,6 +148,43 @@ test('count: onProgress fires per directory when time passes, never when it does
 test('count: importing the worker module on the main thread starts nothing', () => {
   const mod = require('../src/main/countWorker.js');
   assert.equal(typeof mod.countItems, 'function');
+  // in a fresh process, where the module body really runs
+  const r = require('node:child_process').spawnSync(process.execPath,
+    ['-e', `const m = require(${JSON.stringify(WORKER_FILE)}); if (typeof m.countItems !== 'function') process.exit(3);`],
+    { timeout: 10000 });
+  assert.equal(r.status, 0, String(r.stderr));
+});
+
+function runWorker(workerData) {
+  return new Promise((resolve) => {
+    const w = new RealWorker(WORKER_FILE, { workerData });
+    const messages = [];
+    w.on('message', (m) => messages.push(m));
+    w.on('error', (e) => resolve({ messages, error: e }));
+    w.on('exit', (code) => resolve({ messages, code }));
+  });
+}
+
+test('count: the worker entry posts progress and a final done with the same total', async () => {
+  const r = basicTree();
+  const res = await runWorker({ countRoot: r, intervalMs: 0 });
+  assert.equal(res.error, undefined);
+  const last = res.messages[res.messages.length - 1];
+  assert.deepEqual(last, { done: true, items: 7 });
+  const progress = res.messages.slice(0, -1);
+  assert.ok(progress.length >= 1);
+  for (const m of progress) {
+    assert.deepEqual(Object.keys(m), ['items']);
+    assert.ok(Number.isInteger(m.items) && m.items >= 1 && m.items <= 7);
+  }
+});
+
+test('count: the worker entry does nothing without a string countRoot', async () => {
+  for (const data of [{}, { countRoot: 5 }, null, { countRoot: undefined }]) {
+    const res = await runWorker(data);
+    assert.deepEqual(res.messages, [], JSON.stringify(data));
+    assert.equal(res.code, 0);
+  }
 });
 
 // ---- startCount ----
@@ -133,6 +207,7 @@ test('startCount: maps messages to updates', () => {
   const { Fake, made } = makeFake();
   const { u, cb } = collect();
   startCount('/x', cb, { Worker: Fake });
+  assert.equal(made.length, 1);
   made[0].emit('message', { items: 10 });
   made[0].emit('message', { done: true, items: 20 });
   made[0].emit('exit', 0);
@@ -148,11 +223,32 @@ test('startCount: error, non-zero exit and {failed:true} each give exactly one f
     const { Fake, made } = makeFake();
     const { u, cb } = collect();
     startCount('/x', cb, { Worker: Fake });
+    assert.equal(made.length, 1);
     made[0].emit('message', { items: 7 });
     trigger(made[0]);
+    assert.deepEqual(u, [{ state: 'running', items: 7 }, { state: 'failed', items: 7 }]); // before any exit
     made[0].emit('exit', 1);
     made[0].emit('error', new Error('again'));
     assert.deepEqual(u, [{ state: 'running', items: 7 }, { state: 'failed', items: 7 }]);
+  }
+});
+
+test('startCount: messages after done or failed, and null or malformed messages, change nothing', () => {
+  for (const settle of [(w) => w.emit('message', { done: true, items: 3 }), (w) => w.emit('message', { failed: true })]) {
+    const { Fake, made } = makeFake();
+    const { u, cb } = collect();
+    startCount('/x', cb, { Worker: Fake });
+    assert.equal(made.length, 1);
+    ok(() => made[0].emit('message', null));
+    assert.deepEqual(u, []);
+    settle(made[0]);
+    const after = u.length;
+    assert.equal(after, 1);
+    ok(() => made[0].emit('message', { items: 99 }));
+    ok(() => made[0].emit('message', { done: true, items: 100 }));
+    ok(() => made[0].emit('message', { failed: true }));
+    ok(() => made[0].emit('message', null));
+    assert.equal(u.length, after);
   }
 });
 
@@ -160,11 +256,13 @@ test('startCount: exit before done is failed; exit after done is not', () => {
   const a = makeFake();
   const ua = collect();
   startCount('/x', ua.cb, { Worker: a.Fake });
+  assert.equal(a.made.length, 1);
   a.made[0].emit('exit', 0);
   assert.deepEqual(ua.u, [{ state: 'failed', items: 0 }]);
   const b = makeFake();
   const ub = collect();
   startCount('/x', ub.cb, { Worker: b.Fake });
+  assert.equal(b.made.length, 1);
   b.made[0].emit('message', { done: true, items: 3 });
   b.made[0].emit('exit', 0);
   assert.deepEqual(ub.u, [{ state: 'done', items: 3 }]);
@@ -175,9 +273,9 @@ test('startCount: stop terminates once, is idempotent, and silences the callback
   const { u, cb } = collect();
   const before = activeCount();
   const h = startCount('/x', cb, { Worker: Fake });
+  assert.equal(made.length, 1);
   assert.equal(activeCount(), before + 1);
-  h.stop();
-  h.stop();
+  ok(() => { h.stop(); h.stop(); });
   assert.equal(made[0].terminated, 1);
   assert.equal(activeCount(), before);
   made[0].emit('message', { items: 5 });
@@ -190,11 +288,20 @@ test('startCount: stop terminates once, is idempotent, and silences the callback
 test('startCount: stop tolerates a terminate that returns no promise or rejects', async () => {
   const { Fake, made } = makeFake();
   Fake.prototype.terminate = function () { this.terminated++; };
-  startCount('/x', () => {}, { Worker: Fake }).stop();
+  ok(() => startCount('/x', () => {}, { Worker: Fake }).stop());
   const r = makeFake();
   r.Fake.prototype.terminate = function () { this.terminated++; return Promise.reject(new Error('no')); };
-  startCount('/x', () => {}, { Worker: r.Fake }).stop();
-  await sleep(10); // an unguarded rejection would crash the test process
+  const rejected = [];
+  const onRej = (e) => rejected.push(e);
+  process.on('unhandledRejection', onRej);
+  ok(() => startCount('/x', () => {}, { Worker: r.Fake }).stop());
+  const t = makeFake();
+  t.Fake.prototype.terminate = function () { this.terminated++; throw new Error('sync'); };
+  ok(() => startCount('/x', () => {}, { Worker: t.Fake }).stop());
+  await sleep(20);
+  process.off('unhandledRejection', onRej);
+  assert.deepEqual(rejected, []);
+  assert.equal(t.made[0].terminated, 1);
   assert.equal(made[0].terminated, 1);
   assert.equal(r.made[0].terminated, 1);
 });
@@ -204,6 +311,7 @@ test('startCount: activeCount counts live workers and drops one on exit', () => 
   const base = activeCount();
   const h1 = startCount('/x', () => {}, { Worker: Fake });
   startCount('/x', () => {}, { Worker: Fake });
+  assert.equal(made.length, 2);
   assert.equal(activeCount(), base + 2);
   h1.stop();
   assert.equal(activeCount(), base + 1);
@@ -225,6 +333,7 @@ test('startCount: a throwing Worker constructor yields failed and a safe stop', 
 test('startCount: passes the countWorker.js path next to countPass.js and workerData', () => {
   const { Fake, made } = makeFake();
   startCount('/some/root', () => {}, { Worker: Fake });
+  assert.equal(made.length, 1);
   assert.equal(made[0].file, path.join(path.dirname(require.resolve('../src/main/countPass.js')), 'countWorker.js'));
   assert.deepEqual(made[0].opts.workerData, { countRoot: '/some/root' });
 });

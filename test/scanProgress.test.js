@@ -303,7 +303,18 @@ test('count lifecycle: real worker threads are gone after every exit path', asyn
 });
 
 // ---- Task 7: fs:scanSnapshot ----
-const snap = (S, id, seq) => call('fs:scanSnapshot', S, id, seq);
+// A throw inside the handler must fail by assertion, not by an uncaught TypeError.
+const snapSync = (S, id, seq) => {
+  const handler = h.handlers.get('fs:scanSnapshot');
+  assert.equal(typeof handler, 'function', 'fs:scanSnapshot is registered');
+  try { return handler({ sender: S }, id, seq); } catch (e) { return assert.fail('handler threw: ' + e.message); }
+};
+const snap = async (S, id, seq) => snapSync(S, id, seq);
+
+test('scanner registration: the last-scan store lives under the userData path', () => {
+  assert.ok(h.getPathNames.length >= 1);
+  assert.deepEqual([...new Set(h.getPathNames)], ['userData']);
+});
 
 test('snapshot: an unknown scanId is stale and echoes seq', async () => {
   const S = freshSender();
@@ -437,7 +448,7 @@ test('snapshot: reply size does not grow with the tree', async () => {
     const p = call('fs:scan', S, dir, id);
     const ctrl = h.existingState(S).scan.ctrl;
     let reply = null;
-    h.cutAtVisit(ctrl, 5, () => { reply = h.handlers.get('fs:scanSnapshot')({ sender: S }, id, 1); });
+    h.cutAtVisit(ctrl, 5, () => { reply = snapSync(S, id, 1); });
     await p;
     return reply;
   };
@@ -457,7 +468,7 @@ test('snapshot: currentPath is cut to its last 1024 characters and the whole rep
   let reply = null;
   h.cutAtVisit(ctrl, 5, () => {
     ctrl.currentPath = 'a'.repeat(3072) + 'b'.repeat(1024);
-    reply = h.handlers.get('fs:scanSnapshot')({ sender: S }, 'ss-11', 1);
+    reply = snapSync(S, 'ss-11', 1);
   });
   await p;
   assert.equal(reply.currentPath, 'b'.repeat(1024));
