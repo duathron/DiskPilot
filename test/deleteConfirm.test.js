@@ -81,3 +81,25 @@ test('partialDeleteNote: 0, 1 and 2 map to the three texts', () => {
   assert.equal(register.partialDeleteNote(1), SINGLE);
   assert.equal(register.partialDeleteNote(2), PLURAL);
 });
+
+const ONE_OF = 'One of the selected folders was not fully scanned; its real size is larger.';
+
+test('delete confirm: one incomplete folder among several selected items says "One of the selected folders"', async () => {
+  await del([mkDir('m-a'), mkDir('m-b'), mkDir('m-c')], { incompleteCount: 1 });
+  assert.ok(shown[0].detail.includes(ONE_OF));
+  assert.ok(!shown[0].detail.includes(SINGLE));
+  assert.ok(shown[0].detail.includes('Selected items will be removed.'));
+});
+
+test('delete confirm: one incomplete folder with a single selected item keeps the single sentence', async () => {
+  await del([mkDir('s-a')], { incompleteCount: 1 });
+  assert.ok(shown[0].detail.includes(SINGLE));
+  assert.ok(!shown[0].detail.includes(ONE_OF));
+});
+
+test('partialDeleteNote: the total number of selected items picks the one-of sentence', () => {
+  assert.equal(register.partialDeleteNote(1, 1), SINGLE);
+  assert.equal(register.partialDeleteNote(1, 2), ONE_OF);
+  assert.equal(register.partialDeleteNote(2, 5), PLURAL);
+  assert.equal(register.partialDeleteNote(0, 5), '');
+});

@@ -4,11 +4,14 @@ const path = require('path');
 const { ipcMain, dialog, shell, clipboard, BrowserWindow } = require('electron');
 
 // Advisory line for the delete confirm when selected folders were cut by a user cancel.
-function partialDeleteNote(n) {
+function partialDeleteNote(n, total = 1) {
   if (n <= 0) return '';
-  return n === 1
-    ? 'This folder was not fully scanned; its real size is larger.'
-    : 'Some of these folders were not fully scanned; their real size is larger.';
+  if (n === 1) {
+    return total > 1
+      ? 'One of the selected folders was not fully scanned; its real size is larger.'
+      : 'This folder was not fully scanned; its real size is larger.';
+  }
+  return 'Some of these folders were not fully scanned; their real size is larger.';
 }
 
 function registerFileopIpc() {
@@ -40,7 +43,7 @@ function registerFileopIpc() {
 
     // opts comes from the renderer: only a positive integer counts
     const incomplete = Number.isInteger(opts && opts.incompleteCount) && opts.incompleteCount > 0 ? opts.incompleteCount : 0;
-    const note = incomplete > 0 ? `\n\n${partialDeleteNote(incomplete)}` : '';
+    const note = incomplete > 0 ? `\n\n${partialDeleteNote(incomplete, count)}` : '';
 
     const { response } = await dialog.showMessageBox(win, {
       type     : 'warning',

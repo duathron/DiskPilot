@@ -72,7 +72,8 @@ export async function deleteSelected() {
   let lastError = null;
   let res;
   try {
-    const incompleteCount = countIncomplete(paths, findNode);
+    // only a partial tree can hold incomplete folders; skip the walk otherwise
+    const incompleteCount = S.partial ? countIncomplete(paths, findNode) : 0;
     res = await window.dt.deleteItems(paths, { incompleteCount });
   } finally {
     hideDeleteOverlay();

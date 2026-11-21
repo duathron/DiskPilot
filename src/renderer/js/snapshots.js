@@ -222,7 +222,10 @@ function renderSnapshotListUI() {
       const resA = await loadSnapshotChunked(ids[0]);
       const resB = await loadSnapshotChunked(ids[1]);
 
-      if (resA.ok && resB.ok) {
+      if (resA.ok && resB.ok && (resA.data.partial === true || resB.data.partial === true)) {
+        // the list can be stale: the loaded meta is the truth
+        alert('Partial scans cannot be compared.');
+      } else if (resA.ok && resB.ok) {
         // Ensure older snapshot is A and newer is B
         let snapA = resA.data;
         let snapB = resB.data;

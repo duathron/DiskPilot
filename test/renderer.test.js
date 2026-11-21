@@ -178,7 +178,7 @@ test('scan: main-side failure shows the error and does not release', async () =>
 });
 
 const tick = (ms = 4) => new Promise(r => setTimeout(r, ms)); // scan ids are Date.now() based
-function deferred() { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; }
+function deferred() { let resolve, reject; const promise = new Promise((res, rej) => { resolve = res; reject = rej; }); return { promise, resolve, reject }; }
 
 test('scan: the cancelled reply of a superseded scan does not break the newer scan', async () => {
   reset();
@@ -943,4 +943,152 @@ test('progress: the handler is registered through onScanProgress', () => {
   fakeDt({ onScanProgress: (cb) => { handler = cb; } });
   scan.setupScanProgress();
   assert.equal(typeof handler, 'function');
+});
+
+// ── code gate round 1 ────────────────────────────────────────────────────────
+test('cancel: a reply before 3 s leaves no stale "Still stopping" notice behind', async () => {
+  const { first, p } = await startPending();
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    scan.cancelScan();
+    mock.timers.tick(1000);
+    first.resolve({ ok: false, cancelled: true });
+    await p;
+    mock.timers.tick(5000);
+    assert.equal(el.scanNotice.textContent, '');
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test('cancel: a new Scan before 3 s leaves no stale "Still stopping" notice behind', async () => {
+  const first = deferred();
+  const second = deferred();
+  reset();
+  let calls = 0;
+  fakeDt({ scan: () => (++calls === 1 ? first.promise : second.promise) });
+  const p1 = scan.triggerScan('/r');
+  await tick();
+  mock.timers.enable({ apis: ['setTimeout'] });
+  let p2;
+  try {
+    scan.cancelScan();
+    mock.timers.tick(1000);
+    p2 = scan.triggerScan('/r');
+    scan.cancelScan(); // the new scan is stopping too, but its own timer starts later
+    mock.timers.tick(1999);
+    assert.equal(el.scanNotice.textContent, '');
+    mock.timers.tick(1001);
+    assert.equal(el.scanNotice.textContent, scan.STOP_SLOW_TEXT); // the new scan's own timer
+  } finally {
+    mock.timers.reset();
+  }
+  first.resolve({ ok: false, cancelled: true });
+  second.resolve({ ok: false, cancelled: true });
+  await Promise.all([p1, p2]);
+});
+
+test('cancel: a new Scan (not stopping) before 3 s never shows the old notice', async () => {
+  const first = deferred();
+  const second = deferred();
+  reset();
+  let calls = 0;
+  fakeDt({ scan: () => (++calls === 1 ? first.promise : second.promise) });
+  const p1 = scan.triggerScan('/r');
+  await tick();
+  mock.timers.enable({ apis: ['setTimeout'] });
+  let p2;
+  try {
+    scan.cancelScan();
+    mock.timers.tick(1000);
+    p2 = scan.triggerScan('/r');
+    mock.timers.tick(5000);
+    assert.equal(el.scanNotice.textContent, '');
+  } finally {
+    mock.timers.reset();
+  }
+  first.resolve({ ok: false, cancelled: true });
+  second.resolve({ ok: false, cancelled: true });
+  await Promise.all([p1, p2]);
+});
+
+test('cancel: the notice is cleared when the result arrives, so Loading results never shows it', async () => {
+  const { first, p, id } = await startPending();
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    scan.cancelScan();
+    mock.timers.tick(3000);
+  } finally {
+    mock.timers.reset();
+  }
+  assert.equal(el.scanNotice.textContent, scan.STOP_SLOW_TEXT);
+  const { flat, reply } = partialReply(id);
+  const seen = [];
+  globalThis.window.dt.scanChunk = async (sid, i) => { seen.push(el.scanNotice.textContent); return { ok: true, ...codec.sliceChunk(flat, i, 1) }; };
+  first.resolve(reply);
+  await p;
+  assert.ok(seen.length > 0);
+  assert.deepEqual(seen.filter(t => t !== ''), []);
+  assert.equal(el.scanNotice.textContent, '');
+});
+
+test('scan: a rejecting scan call is shown as an error and resets the scan view', async () => {
+  reset();
+  fakeDt({ scan: async () => { throw new Error('ipc boom'); } });
+  await assert.doesNotReject(scan.triggerScan('/r'));
+  assert.equal(statusLog.at(-1), 'Error: ipc boom');
+  assert.equal(S.scanning, false);
+  assert.equal(S.stopping, false);
+  assert.equal(S.scanId, null);
+  assert.equal(el.btnScan.disabled, false);
+  assert.equal(el.stateEmpty.style.display, 'flex');
+});
+
+test('scan: a rejecting scan call after Cancel resets stopping too', async () => {
+  const first = deferred();
+  reset();
+  fakeDt({ scan: () => first.promise });
+  const p = scan.triggerScan('/r');
+  await tick();
+  scan.cancelScan();
+  first.reject(new Error('late'));
+  await assert.doesNotReject(p);
+  assert.equal(S.stopping, false);
+  assert.equal(S.scanning, false);
+  assert.equal(statusLog.at(-1), 'Error: late');
+});
+
+test('scan: a rejection of a superseded scan leaves the newer scan alone', async () => {
+  const first = deferred();
+  const second = deferred();
+  reset();
+  let calls = 0;
+  fakeDt({ scan: () => (++calls === 1 ? first.promise : second.promise) });
+  const p1 = scan.triggerScan('/r');
+  await tick();
+  const p2 = scan.triggerScan('/r');
+  await tick();
+  first.reject(new Error('old boom'));
+  await assert.doesNotReject(p1);
+  assert.equal(S.scanning, true);
+  assert.notEqual(S.scanId, null);
+  assert.equal(statusLog.includes('Error: old boom'), false);
+  second.resolve({ ok: false, cancelled: true });
+  await p2;
+});
+
+test('compare: a loaded snapshot whose meta says partial is never compared, even if the list was stale', async () => {
+  reset();
+  putSnap('snap-p1', 10, sampleTree());
+  putSnap('snap-p2', 20, sampleTree());
+  snapStore['snap-p2'].meta.partial = true;
+  const { log, compare, card } = await openCompare(listOf('snap-p1', 'snap-p2'));
+  assert.equal(compare.disabled, false); // the list does not know
+  card.innerHTML = '';
+  globalThis.alerts.length = 0;
+  await compare.listeners.click();
+  assert.equal(card.innerHTML, '');
+  assert.deepEqual(globalThis.alerts, ['Partial scans cannot be compared.']);
+  assert.deepEqual(log.loadReleased, ['L-snap-p1', 'L-snap-p2']);
+  assert.equal(compare.disabled, false);
 });

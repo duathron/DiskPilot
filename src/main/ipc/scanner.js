@@ -101,7 +101,7 @@ async function scanNode(nodePath, sender, scanId, ctrl, seenInodes) {
         node.files   += 1;
       }
       node.children.push(child);
-      if (child.incomplete) { node.incomplete = true; break; }
+      if (child.incomplete) node.incomplete = true;
     }
 
     node.children.sort((a, b) => b.size - a.size);

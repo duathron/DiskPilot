@@ -90,7 +90,20 @@ export async function triggerScan(dirPath) {
   updateStatusBar('Scanning…', p);
 
   const myScanId = S.scanId;
-  const result = await window.dt.scan(p, myScanId);
+  let result;
+  try {
+    result = await window.dt.scan(p, myScanId);
+  } catch (err) {
+    if (S.scanId !== myScanId) return; // superseded: the newer scan owns the view
+    _clearStopTimer();
+    S.stopping = false;
+    S.scanning = false;
+    S.scanId   = null;
+    setToolbarBusy(false);
+    updateStatusBar(`Error: ${err.message || 'Unknown'}`);
+    showState(S.tree ? 'tree' : 'empty');
+    return;
+  }
 
   window.dt.trackEvent('scan_start', { path: p });
 
@@ -112,6 +125,7 @@ export async function triggerScan(dirPath) {
   }
 
   _clearStopTimer();
+  el.scanNotice.textContent = '';
   S.stopping = false;
   setToolbarBusy(true);
   _loadingId = myScanId;

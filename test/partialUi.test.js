@@ -84,6 +84,7 @@ test('delete: the selected incomplete folders are counted and passed', async () 
   const calls = [];
   globalThis.window = { dt: { deleteItems: async (paths, opts) => { calls.push([paths, opts]); return { cancelled: true, deletedPaths: [] }; } } };
   S.tree = deleteTree();
+  S.partial = true; // the count is only taken for a partial tree
   const cases = [
     [['/r/a', '/r/c'], 1], [['/r/c', '/r/f'], 0], [['/r/a'], 1], [['/r/missing'], 0],
   ];
@@ -93,7 +94,7 @@ test('delete: the selected incomplete folders are counted and passed', async () 
     await fileops.deleteSelected();
     assert.deepEqual(calls, [[sel, { incompleteCount: n }]]);
   }
-  S.tree = null; S.selectedSet = new Set();
+  S.tree = null; S.selectedSet = new Set(); S.partial = false;
 });
 
 test('delete: the status after a delete keeps the partial text', async () => {
@@ -141,4 +142,29 @@ test('delete: with no tree the status line is not touched and nothing throws', a
   assert.equal(statusLog.includes('Partial scan — sizes are lower bounds'), false);
   assert.equal(statusLog.includes('Scan complete'), false);
   S.selectedSet = new Set(); S.partial = false;
+});
+
+test('delete: the incomplete count is only computed for a partial tree', async () => {
+  const fileops = await import(JS + 'fileops.js');
+  globalThis.window = { dt: { deleteItems: async (paths, opts) => { calls.push(opts); return { cancelled: true, deletedPaths: [] }; } } };
+  const calls = [];
+  let reads = 0;
+  const watched = () => {
+    const root = deleteTree();
+    for (const c of root.children) {
+      const p = c.path;
+      Object.defineProperty(c, 'path', { get() { reads++; return p; }, enumerable: true });
+    }
+    return root;
+  };
+  S.tree = watched(); S.selectedSet = new Set(['/r/a']); S.partial = false;
+  await fileops.deleteSelected();
+  assert.equal(reads, 0);
+  assert.deepEqual(calls, [{ incompleteCount: 0 }]);
+  calls.length = 0;
+  S.tree = watched(); S.selectedSet = new Set(['/r/a']); S.partial = true;
+  await fileops.deleteSelected();
+  assert.ok(reads > 0);
+  assert.deepEqual(calls, [{ incompleteCount: 1 }]);
+  S.tree = null; S.selectedSet = new Set(); S.partial = false;
 });
