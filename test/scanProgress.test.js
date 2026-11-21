@@ -118,3 +118,186 @@ test('parity: countItemsSync equals the scan node count on the fixture and on cy
   assert.equal(res2.nodeCount, countFlat(rebuildTree(await pullAll(h, A, res2))));
   await call('fs:releaseScan', A, 'par-2');
 });
+
+// ---- Task 6: count lifecycle ----
+const countPass = require('../src/main/countPass.js');
+const realStartCount = countPass.startCount;
+let starts = [];
+let stops = 0;
+function installCountSpy(onStart) {
+  starts = [];
+  stops = 0;
+  countPass.startCount = (root, cb) => {
+    starts.push({ root, cb });
+    if (onStart) onStart(cb);
+    return { stop() { stops++; } };
+  };
+}
+test.afterEach(() => { countPass.startCount = realStartCount; });
+
+function bigTree(name = 'big') {
+  const dir = h.mkTmp(name);
+  for (let d = 0; d < 9; d++) {
+    fs.mkdirSync(path.join(dir, 'd' + d));
+    for (let f = 0; f < 50; f++) fs.writeFileSync(path.join(dir, 'd' + d, 'f' + f), 'x');
+  }
+  return dir;
+}
+let nextId = 100;
+const freshSender = () => h.makeSender(nextId++);
+const tick = () => new Promise((r) => setImmediate(r));
+
+test('count lifecycle: started for the scan root before the first await', async () => {
+  installCountSpy();
+  const dir = bigTree();
+  const p = call('fs:scan', A, dir, 'cl-1');
+  assert.equal(starts.length, 1);
+  assert.equal(starts[0].root, dir);
+  await p;
+  await call('fs:releaseScan', A, 'cl-1');
+});
+
+test('count lifecycle: stopped exactly once after a normal end', async () => {
+  installCountSpy();
+  const S = freshSender();
+  const res = await call('fs:scan', S, bigTree(), 'cl-2');
+  assert.equal(res.ok, true);
+  assert.equal(starts.length, 1);
+  assert.equal(stops, 1);
+});
+
+test('count lifecycle: stopped on user cancel, synchronously', async () => {
+  installCountSpy();
+  const S = freshSender();
+  const p = call('fs:scan', S, bigTree(), 'cl-3');
+  await call('fs:cancelScan', S, 'cl-3');
+  assert.equal(starts.length, 1);
+  assert.equal(stops, 1);
+  const res = await p;
+  assert.equal(res.partial, true);
+  assert.equal(stops, 1);
+});
+
+test('count lifecycle: stopped when the scan is superseded', async () => {
+  installCountSpy();
+  const S = freshSender();
+  const dir = bigTree();
+  const p1 = call('fs:scan', S, dir, 'cl-4a');
+  const p2 = call('fs:scan', S, dir, 'cl-4b');
+  assert.equal(starts.length, 2);
+  assert.equal(stops, 1);
+  await Promise.all([p1, p2]);
+  assert.equal(stops, 2);
+});
+
+test('count lifecycle: stopped when the window is destroyed', async () => {
+  installCountSpy();
+  const S = freshSender();
+  const p = call('fs:scan', S, bigTree(), 'cl-5');
+  S.emit('destroyed');
+  assert.equal(stops, 1);
+  assert.deepEqual(await p, { ok: false, cancelled: true });
+  assert.equal(stops, 1);
+});
+
+test('count lifecycle: stopped on render-process-gone', async () => {
+  installCountSpy();
+  const S = freshSender();
+  const p = call('fs:scan', S, bigTree(), 'cl-6');
+  S.emit('render-process-gone');
+  assert.equal(stops, 1);
+  assert.deepEqual(await p, { ok: false, cancelled: true });
+  assert.equal(stops, 1);
+});
+
+test('count lifecycle: stopped when the scan throws', async () => {
+  installCountSpy();
+  const S = freshSender();
+  S.isDestroyed = () => { throw new Error('boom'); };
+  const res = await call('fs:scan', S, bigTree(), 'cl-7');
+  assert.equal(res.ok, false);
+  assert.equal(res.error, 'boom');
+  assert.equal(stops, 1);
+});
+
+test('count lifecycle: a second window\'s scan does not stop the first window\'s count', async () => {
+  installCountSpy();
+  const S1 = freshSender();
+  const S2 = freshSender();
+  const dir = bigTree();
+  const p1 = call('fs:scan', S1, dir, 'cl-8a');
+  const p2 = call('fs:scan', S2, dir, 'cl-8b');
+  assert.equal(starts.length, 2);
+  assert.equal(stops, 0);
+  await Promise.all([p1, p2]);
+  assert.equal(stops, 2);
+});
+
+test('count lifecycle: the update callback is stored in scan.count', async () => {
+  installCountSpy();
+  const S = freshSender();
+  const p = call('fs:scan', S, bigTree(), 'cl-9');
+  const scan = () => h.existingState(S).scan;
+  assert.deepEqual(scan().count, { state: 'running', items: 0 });
+  starts[0].cb({ state: 'running', items: 42 });
+  assert.deepEqual(scan().count, { state: 'running', items: 42 });
+  starts[0].cb({ state: 'done', items: 99 });
+  assert.deepEqual(scan().count, { state: 'done', items: 99 });
+  starts[0].cb({ state: 'failed', items: 7 });
+  assert.deepEqual(scan().count, { state: 'failed', items: 7 });
+  await p;
+});
+
+test('count lifecycle: a synchronous failed update at start is kept', async () => {
+  installCountSpy((cb) => cb({ state: 'failed', items: 0 }));
+  const S = freshSender();
+  const p = call('fs:scan', S, bigTree(), 'cl-10');
+  assert.equal(h.existingState(S).scan.count.state, 'failed');
+  await p;
+});
+
+test('count lifecycle: a worker crash mid-scan does not change the scan result', async () => {
+  installCountSpy();
+  const S = freshSender();
+  const dir = bigTree();
+  const p = call('fs:scan', S, dir, 'cl-11');
+  await tick();
+  starts[0].cb({ state: 'failed', items: 3 });
+  const res = await p;
+  assert.equal(res.ok, true);
+  assert.equal(res.nodeCount, countItemsSync(dir));
+});
+
+test('count lifecycle: real worker threads are gone after every exit path', async () => {
+  const dir = bigTree();
+  const settle = async () => {
+    for (let i = 0; i < 80 && countPass.activeCount() !== 0; i++) await new Promise((r) => setTimeout(r, 25));
+    return countPass.activeCount();
+  };
+  assert.equal(await settle(), 0);
+  // normal end
+  const S0 = freshSender();
+  await call('fs:scan', S0, dir, 'rw-0');
+  assert.equal(await settle(), 0);
+  // user cancel (synchronous)
+  const S1 = freshSender();
+  const p1 = call('fs:scan', S1, dir, 'rw-1');
+  assert.equal(countPass.activeCount(), 1);
+  await call('fs:cancelScan', S1, 'rw-1');
+  assert.equal(countPass.activeCount(), 0);
+  await p1;
+  // supersede: only the new scan's worker is live
+  const S2 = freshSender();
+  const p2a = call('fs:scan', S2, dir, 'rw-2a');
+  const p2b = call('fs:scan', S2, dir, 'rw-2b');
+  assert.equal(countPass.activeCount(), 1);
+  await Promise.all([p2a, p2b]);
+  assert.equal(await settle(), 0);
+  // window destroyed
+  const S3 = freshSender();
+  const p3 = call('fs:scan', S3, dir, 'rw-3');
+  assert.equal(countPass.activeCount(), 1);
+  S3.emit('destroyed');
+  assert.equal(countPass.activeCount(), 0);
+  await p3;
+});

@@ -5,6 +5,7 @@ const { promisify } = require('util');
 const { ipcMain } = require('electron');
 const { stateFor, existingState } = require('../senderState');
 const { createCtrl, cancelScanCtrl } = require('../scanCtrl');
+const countPass = require('../countPass');
 const { flattenTree, chunkCount, sliceChunk } = require('../treeTransfer');
 
 const readdirAsync = promisify(fs.readdir);
@@ -128,12 +129,23 @@ module.exports = function registerScannerIpc() {
   ipcMain.handle('fs:scan', async (event, dirPath, scanId) => {
     if (!scanId) scanId = `${Date.now()}`;
     const st   = stateFor(event.sender);
-    const scan = { id: scanId, ctrl: createCtrl() };
-    if (st.scan) cancelScanCtrl(st.scan.ctrl, 'superseded');
+    const scan = { id: scanId, ctrl: createCtrl(), count: { state: 'running', items: 0 }, stopCount() {} };
+    if (st.scan) {
+      cancelScanCtrl(st.scan.ctrl, 'superseded');
+      st.scan.stopCount();
+    }
     st.scan = scan;
     st.transfer = null;
 
     try {
+      // The count starts before the first await; a synchronous failed update must win.
+      const countHandle = countPass.startCount(dirPath, (update) => { scan.count = update; });
+      let countStopped = false;
+      scan.stopCount = () => {
+        if (countStopped) return;
+        countStopped = true;
+        countHandle.stop();
+      };
       const seenInodes = new Set();
       const data = await scanNode(dirPath, event.sender, scanId, scan.ctrl, seenInodes);
       // A user cancel keeps the partial tree; superseded and window cancels discard it.
@@ -148,6 +160,8 @@ module.exports = function registerScannerIpc() {
     } catch (err) {
       if (st.scan === scan) st.scan = null;
       return { ok: false, error: err.message };
+    } finally {
+      scan.stopCount();
     }
   });
 
@@ -167,7 +181,10 @@ module.exports = function registerScannerIpc() {
   ipcMain.handle('fs:cancelScan', (event, scanId) => {
     const st = existingState(event.sender);
     if (!st) return;
-    if (st.scan && st.scan.id === scanId) cancelScanCtrl(st.scan.ctrl, 'user');
+    if (st.scan && st.scan.id === scanId) {
+      cancelScanCtrl(st.scan.ctrl, 'user');
+      st.scan.stopCount();
+    }
   });
 };
 

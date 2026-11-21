@@ -13,7 +13,10 @@ const hooked = new Set(); // sender ids whose listeners are attached (until the 
 function dropState(id) {
   const st = states.get(id);
   if (!st) return;
-  if (st.scan) cancelScanCtrl(st.scan.ctrl, 'window');
+  if (st.scan) {
+    cancelScanCtrl(st.scan.ctrl, 'window');
+    st.scan.stopCount();
+  }
   st.scan = null;
   if (st.dup) st.dup.ctrl.cancelled = true;
   st.dup = null;
