@@ -481,3 +481,178 @@ test('snapshot: a never-scanned folder has estimate null after resolution', asyn
   assert.equal((await snap(S, 'ss-13', 1)).estimate, null);
   await p;
 });
+
+// ---- Task 8: last-scan store ----
+const STORE = () => path.join(h.userData, 'lastScans.json');
+function stored(dir) {
+  let all = {};
+  try { all = JSON.parse(fs.readFileSync(STORE(), 'utf8')); } catch (_) { all = {}; }
+  return all[path.resolve(dir)];
+}
+function smallTree(name = 'st') {
+  const dir = h.mkTmp(name);
+  fs.mkdirSync(path.join(dir, 'a'));
+  fs.writeFileSync(path.join(dir, 'a', 'f1'), 'x'.repeat(5000));
+  fs.writeFileSync(path.join(dir, 'f2'), 'y'.repeat(9000));
+  return dir;
+}
+
+test('store: a normal end writes size, node count and a date', async () => {
+  installCountSpy();
+  const S = freshSender();
+  const dir = smallTree();
+  const res = await call('fs:scan', S, dir, 'st-1');
+  const tree = rebuildTree(await pullAll(h, S, res));
+  const e = stored(dir);
+  assert.deepEqual(Object.keys(e).sort(), ['date', 'items', 'size']);
+  assert.equal(e.size, tree.size);
+  assert.ok(e.size > 0);
+  assert.equal(e.items, res.nodeCount);
+  assert.ok(Math.abs(e.date - Date.now()) < 5000);
+  await call('fs:releaseScan', S, 'st-1');
+});
+
+test('store: a rescan replaces the entry', async () => {
+  installCountSpy();
+  const S = freshSender();
+  const dir = smallTree();
+  const r1 = await call('fs:scan', S, dir, 'st-2a');
+  const first = stored(dir);
+  fs.writeFileSync(path.join(dir, 'new'), 'z');
+  const r2 = await call('fs:scan', S, dir, 'st-2b');
+  assert.equal(r2.nodeCount, r1.nodeCount + 1);
+  assert.equal(stored(dir).items, first.items + 1);
+});
+
+test('store: a user cancel writes nothing', async () => {
+  installCountSpy();
+  const S = freshSender();
+  const dir = bigTree('st3');
+  const p = call('fs:scan', S, dir, 'st-3');
+  await call('fs:cancelScan', S, 'st-3');
+  const res = await p;
+  assert.equal(res.partial, true);
+  assert.equal(stored(dir), undefined);
+});
+
+test('store: a user cancel at the very last visit of a complete tree writes nothing', async () => {
+  installCountSpy();
+  const S = freshSender();
+  const dir = h.mkTmp('st3b');
+  fs.writeFileSync(path.join(dir, 'a'), 'x');
+  fs.writeFileSync(path.join(dir, 'b'), 'x');
+  const p = call('fs:scan', S, dir, 'st-3b');
+  const ctrl = h.existingState(S).scan.ctrl;
+  h.cutAtVisit(ctrl, 3, () => h.scanner.cancelScanCtrl(ctrl, 'user'));
+  const res = await p;
+  assert.equal(res.ok, true);
+  assert.equal(res.partial, false);
+  assert.equal(ctrl.cancelled, true);
+  assert.equal(stored(dir), undefined);
+});
+
+test('store: a superseded scan writes nothing, the superseding one writes its own', async () => {
+  installCountSpy();
+  const S = freshSender();
+  const dirA = bigTree('st4a');
+  const dirB = smallTree('st4b');
+  const p1 = call('fs:scan', S, dirA, 'st-4a');
+  const p2 = call('fs:scan', S, dirB, 'st-4b');
+  await Promise.all([p1, p2]);
+  assert.equal(stored(dirA), undefined);
+  assert.ok(stored(dirB));
+});
+
+test('store: a window destroyed mid-scan writes nothing', async () => {
+  installCountSpy();
+  const S = freshSender();
+  const dir = bigTree('st5');
+  const p = call('fs:scan', S, dir, 'st-5');
+  S.emit('destroyed');
+  assert.deepEqual(await p, { ok: false, cancelled: true });
+  assert.equal(stored(dir), undefined);
+});
+
+test('store: a sender that reports destroyed at the end writes nothing', async () => {
+  installCountSpy();
+  const S = freshSender();
+  let calls = 0;
+  S.isDestroyed = () => ++calls > 1; // alive for the keep check, gone for the store check
+  const dir = smallTree('st6');
+  const res = await call('fs:scan', S, dir, 'st-6');
+  assert.equal(res.ok, true);
+  assert.equal(stored(dir), undefined);
+  let gone = false;
+  S.isDestroyed = () => gone;
+  const dir2 = smallTree('st6b');
+  const p = call('fs:scan', S, dir2, 'st-6b');
+  gone = true;
+  assert.deepEqual(await p, { ok: false, cancelled: true });
+  assert.equal(stored(dir2), undefined);
+});
+
+test('store: a plain-file root writes nothing', async () => {
+  installCountSpy();
+  const S = freshSender();
+  const dir = h.mkTmp('st7');
+  const file = path.join(dir, 'file');
+  fs.writeFileSync(file, 'x');
+  const res = await call('fs:scan', S, file, 'st-7');
+  assert.equal(res.ok, true);
+  assert.equal(stored(file), undefined);
+});
+
+test('store: an unreadable or missing root writes nothing', async () => {
+  installCountSpy();
+  const S = freshSender();
+  const missing = path.join(h.mkTmp('st8'), 'missing');
+  const res = await call('fs:scan', S, missing, 'st-8');
+  assert.equal(res.ok, true);
+  assert.equal(res.nodeCount, 1);
+  assert.equal(stored(missing), undefined);
+  if (!isRoot) {
+    const dir = h.mkTmp('st8b');
+    const locked = path.join(dir, 'locked');
+    fs.mkdirSync(locked);
+    fs.chmodSync(locked, 0o000);
+    const res2 = await call('fs:scan', S, locked, 'st-8b');
+    assert.equal(res2.ok, true);
+    assert.equal(stored(locked), undefined);
+  }
+});
+
+test('store: an exception in the scan writes nothing', async () => {
+  installCountSpy();
+  const S = freshSender();
+  S.isDestroyed = () => { throw new Error('boom'); };
+  const dir = smallTree('st9');
+  const res = await call('fs:scan', S, dir, 'st-9');
+  assert.equal(res.ok, false);
+  assert.equal(stored(dir), undefined);
+});
+
+test('store: a corrupt lastScans.json before the scan is replaced by a valid file after a normal end', async () => {
+  installCountSpy();
+  // a fresh harness instance would re-read the file; here the file is corrupt before the first read of a new key
+  fs.writeFileSync(STORE(), '{{{');
+  const S = freshSender();
+  const dir = smallTree('st10');
+  const res = await call('fs:scan', S, dir, 'st-10');
+  assert.equal(res.ok, true);
+  assert.doesNotThrow(() => JSON.parse(fs.readFileSync(STORE(), 'utf8')));
+  assert.ok(stored(dir));
+});
+
+test('snapshot: a second scan of the same folder carries a last-scan estimate', async () => {
+  installCountSpy();
+  const S = freshSender();
+  const dir = smallTree('st11');
+  const first = await call('fs:scan', S, dir, 'st-11a');
+  const e = stored(dir);
+  const p = call('fs:scan', S, dir, 'st-11b');
+  await tick();
+  await tick();
+  const reply = await snap(S, 'st-11b', 1);
+  assert.deepEqual(reply.estimate, { kind: 'last', items: first.nodeCount, bytes: e.size, date: e.date });
+  await p;
+});

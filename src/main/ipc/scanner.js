@@ -156,6 +156,10 @@ module.exports = function registerScannerIpc() {
       const partial = data.incomplete === true;
       if (partial) data.partial = true;
       const flat = flattenTree(data);
+      // The one write of the last-scan store: a normal, complete end of a directory scan.
+      if (!scan.ctrl.cancelled && !event.sender.isDestroyed() && !data.partial && !data.error && data.isDir) {
+        lastScans.put(dirPath, { size: data.size, items: flat.nodes.length, date: Date.now() });
+      }
       st.transfer = { id: scanId, flat };
       return { ok: true, scanId, partial, nodeCount: flat.nodes.length, chunkCount: chunkCount(flat.nodes.length) };
     } catch (err) {
