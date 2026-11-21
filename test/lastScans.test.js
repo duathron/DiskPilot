@@ -1,0 +1,226 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { execFileSync } = require('node:child_process');
+
+const tmpDirs = [];
+const mkTmp = () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'diskpilot-test-ls-'));
+  tmpDirs.push(dir);
+  return dir;
+};
+test.after(() => {
+  for (const d of tmpDirs) { try { fs.rmSync(d, { recursive: true, force: true }); } catch (_) {} }
+});
+
+const { createLastScans } = require('../src/main/lastScans.js');
+const E = (n, date) => ({ size: n, items: n + 1, date: date === undefined ? 1000 + n : date });
+const fileIn = (dir) => path.join(dir, 'lastScans.json');
+const onDisk = (f) => JSON.parse(fs.readFileSync(f, 'utf8'));
+
+test('lastScans: put then get returns the entry; unknown path is null', () => {
+  const f = fileIn(mkTmp());
+  const s = createLastScans(f);
+  assert.equal(s.get('/a'), null);
+  assert.equal(s.put('/a', E(1)), true);
+  assert.deepEqual(s.get('/a'), E(1));
+  assert.equal(s.get('/b'), null);
+});
+
+test('lastScans: a second instance on the same file sees the stored entry', () => {
+  const f = fileIn(mkTmp());
+  createLastScans(f).put('/a', E(1));
+  assert.deepEqual(createLastScans(f).get('/a'), E(1));
+});
+
+test('lastScans: keys are resolved (trailing slash and dot segments give the same entry)', () => {
+  const s = createLastScans(fileIn(mkTmp()));
+  s.put('/x/y/', E(2));
+  assert.deepEqual(s.get('/x/./y'), E(2));
+});
+
+test('lastScans: cap evicts the oldest date', () => {
+  const f = fileIn(mkTmp());
+  const s = createLastScans(f, { max: 3 });
+  for (const d of [10, 20, 30, 40]) s.put('/p' + d, { size: 1, items: 1, date: d });
+  assert.equal(s.get('/p10'), null);
+  for (const d of [20, 30, 40]) assert.ok(s.get('/p' + d));
+  assert.equal(Object.keys(onDisk(f)).length, 3);
+});
+
+test('lastScans: the default cap is 200', () => {
+  const f = fileIn(mkTmp());
+  const s = createLastScans(f);
+  for (let i = 1; i <= 201; i++) s.put('/p' + i, { size: 1, items: 1, date: i });
+  const disk = onDisk(f);
+  assert.equal(Object.keys(disk).length, 200);
+  assert.equal(disk[path.resolve('/p1')], undefined);
+  assert.ok(disk[path.resolve('/p2')]);
+  assert.ok(disk[path.resolve('/p201')]);
+});
+
+test('lastScans: putting an existing path replaces it without growing', () => {
+  const f = fileIn(mkTmp());
+  const s = createLastScans(f, { max: 2 });
+  s.put('/a', { size: 1, items: 1, date: 10 });
+  s.put('/b', { size: 1, items: 1, date: 20 });
+  s.put('/a', { size: 9, items: 9, date: 30 });
+  assert.deepEqual(s.get('/a'), { size: 9, items: 9, date: 30 });
+  assert.ok(s.get('/b'));
+  assert.equal(Object.keys(onDisk(f)).length, 2);
+});
+
+test('lastScans: equal dates evict the first inserted', () => {
+  const s = createLastScans(fileIn(mkTmp()), { max: 2 });
+  s.put('/a', { size: 1, items: 1, date: 5 });
+  s.put('/b', { size: 1, items: 1, date: 5 });
+  s.put('/c', { size: 1, items: 1, date: 5 });
+  assert.equal(s.get('/a'), null);
+  assert.ok(s.get('/b'));
+  assert.ok(s.get('/c'));
+});
+
+test('lastScans: write is atomic: a failing rename leaves the old file intact and removes the temp file', () => {
+  const dir = mkTmp();
+  const f = fileIn(dir);
+  createLastScans(f).put('/a', E(1));
+  const before = fs.readFileSync(f);
+  const failing = { ...fs, renameSync() { throw new Error('rename'); } };
+  const s = createLastScans(f, { fs: failing });
+  assert.equal(s.put('/b', E(2)), false);
+  assert.ok(fs.readFileSync(f).equals(before));
+  assert.deepEqual(fs.readdirSync(dir).filter((n) => n.includes('.tmp-')), []);
+  assert.deepEqual(s.get('/b'), E(2));
+});
+
+test('lastScans: write goes through a random-named temp file opened wx with mode 0600, then rename; a stale temp file is ignored', () => {
+  const dir = mkTmp();
+  const f = fileIn(dir);
+  fs.writeFileSync(f + '.tmp-deadbeef', 'junk');
+  const log = [];
+  const spy = {
+    ...fs,
+    openSync(p, flags, mode) {
+      if (typeof flags === 'string') log.push(['open', p, flags, mode]);
+      return fs.openSync(p, flags, mode);
+    },
+    writeSync(...a) { log.push(['write']); return fs.writeSync(...a); },
+    renameSync(a, b) { log.push(['rename', a, b]); return fs.renameSync(a, b); },
+  };
+  const s = createLastScans(f, { fs: spy });
+  assert.equal(s.put('/a', E(1)), true);
+  assert.equal(s.put('/b', E(2)), true);
+  const opens = log.filter((l) => l[0] === 'open');
+  assert.equal(opens.length, 2);
+  for (const o of opens) {
+    assert.equal(path.dirname(o[1]), dir);
+    assert.match(o[1], /lastScans\.json\.tmp-[0-9a-f]{8}$/);
+    assert.equal(o[2], 'wx');
+    assert.equal(o[3], 0o600);
+  }
+  assert.notEqual(opens[0][1], opens[1][1]);
+  const kinds = log.map((l) => l[0]);
+  assert.deepEqual(kinds.slice(0, 3), ['open', 'write', 'rename']);
+  const renames = log.filter((l) => l[0] === 'rename');
+  assert.equal(renames[0][1], opens[0][1]);
+  assert.equal(renames[0][2], f);
+  assert.equal(fs.readFileSync(f + '.tmp-deadbeef', 'utf8'), 'junk');
+});
+
+test('lastScans: a corrupt file (not JSON, empty file, array, null, number) is treated as empty and a put overwrites it', () => {
+  for (const text of ['{{{', '', '[1,2]', 'null', '42']) {
+    const f = fileIn(mkTmp());
+    fs.writeFileSync(f, text);
+    const s = createLastScans(f);
+    assert.equal(s.get('/a'), null);
+    assert.equal(s.put('/a', E(1)), true);
+    assert.deepEqual(Object.keys(onDisk(f)), [path.resolve('/a')]);
+  }
+});
+
+test('lastScans: invalid entries are dropped on load', () => {
+  const f = fileIn(mkTmp());
+  fs.writeFileSync(f, JSON.stringify({
+    '/a': { size: 1, items: 2, date: 3 },
+    '/b': { size: 'x', items: 1, date: 1 },
+    '/c': { size: -1, items: 1, date: 1 },
+    '/d': { size: 1, items: NaN, date: 1 },
+    '/e': 5,
+    '/f': { size: 1, items: -2, date: 1 },
+    '/g': { size: 1, items: 1, date: 'x' },
+    '/h': { size: 1, items: 1 },
+  }));
+  const s = createLastScans(f);
+  assert.deepEqual(s.get('/a'), { size: 1, items: 2, date: 3 });
+  for (const k of ['/b', '/c', '/d', '/e', '/f', '/g', '/h']) assert.equal(s.get(k), null, k);
+});
+
+test('lastScans: a __proto__ entry from disk round-trips as a plain key', () => {
+  const f = fileIn(mkTmp());
+  fs.writeFileSync(f, '{"__proto__":{"size":1,"items":1,"date":1}}');
+  const s = createLastScans(f);
+  assert.equal(({}).size, undefined);
+  assert.equal(s.put('/other', E(3)), true);
+  const parsed = JSON.parse(fs.readFileSync(f, 'utf8'));
+  assert.equal(Object.hasOwn(parsed, '__proto__'), true);
+  assert.deepEqual(Object.getPrototypeOf(parsed), Object.prototype);
+  assert.equal(parsed.size, undefined);
+});
+
+test('lastScans: a FIFO, a directory, a symlinked file and a file over 4 MiB are treated as empty', () => {
+  const good = JSON.stringify({ [path.resolve('/a')]: E(1) });
+  const cases = [];
+  if (process.platform !== 'win32') {
+    const dFifo = mkTmp();
+    execFileSync('mkfifo', [fileIn(dFifo)]);
+    cases.push(fileIn(dFifo));
+    const dLink = mkTmp();
+    fs.writeFileSync(path.join(dLink, 'real.json'), good);
+    fs.symlinkSync(path.join(dLink, 'real.json'), fileIn(dLink));
+    cases.push(fileIn(dLink));
+  }
+  const dDir = mkTmp();
+  fs.mkdirSync(fileIn(dDir));
+  cases.push(fileIn(dDir));
+  const dBig = mkTmp();
+  fs.writeFileSync(fileIn(dBig), good + ' '.repeat(5 * 1024 * 1024));
+  cases.push(fileIn(dBig));
+  for (const f of cases) assert.equal(createLastScans(f).get('/a'), null, f);
+});
+
+test('lastScans: a future date is clamped to now', () => {
+  const f = fileIn(mkTmp());
+  const s = createLastScans(f);
+  s.put('/a', { size: 1, items: 1, date: Date.now() + 1e12 });
+  assert.ok(s.get('/a').date <= Date.now());
+  const f2 = fileIn(mkTmp());
+  fs.writeFileSync(f2, JSON.stringify({ [path.resolve('/b')]: { size: 1, items: 1, date: Date.now() + 1e12 } }));
+  assert.ok(createLastScans(f2).get('/b').date <= Date.now());
+});
+
+test('lastScans: 500 entries on disk are trimmed to 200, oldest out, on first put', () => {
+  const f = fileIn(mkTmp());
+  const o = {};
+  for (let i = 0; i < 500; i++) o['/k' + i] = { size: 1, items: 1, date: i + 1 };
+  fs.writeFileSync(f, JSON.stringify(o));
+  const s = createLastScans(f);
+  assert.equal(s.put('/new', { size: 1, items: 1, date: 9999 }), true);
+  const disk = onDisk(f);
+  assert.equal(Object.keys(disk).length, 200);
+  assert.equal(disk['/k0'], undefined);
+  assert.equal(disk['/k299'], undefined);
+  assert.ok(disk['/k301']);
+  assert.ok(disk[path.resolve('/new')]);
+});
+
+test('lastScans: an unwritable directory makes put return false but get still works', () => {
+  const dir = mkTmp();
+  const blocker = path.join(dir, 'file');
+  fs.writeFileSync(blocker, 'x');
+  const s = createLastScans(path.join(blocker, 'sub', 'lastScans.json'));
+  assert.equal(s.put('/a', E(1)), false);
+  assert.deepEqual(s.get('/a'), E(1));
+});
