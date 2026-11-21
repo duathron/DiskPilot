@@ -301,3 +301,183 @@ test('count lifecycle: real worker threads are gone after every exit path', asyn
   assert.equal(countPass.activeCount(), 0);
   await p3;
 });
+
+// ---- Task 7: fs:scanSnapshot ----
+const snap = (S, id, seq) => call('fs:scanSnapshot', S, id, seq);
+
+test('snapshot: an unknown scanId is stale and echoes seq', async () => {
+  const S = freshSender();
+  assert.deepEqual(await snap(S, 'nope', 5), { seq: 5, stale: true });
+  assert.equal(h.existingState(S), undefined);
+  installCountSpy();
+  const p = call('fs:scan', S, bigTree(), 'ss-1');
+  assert.deepEqual(await snap(S, 'other-id', 6), { seq: 6, stale: true });
+  await p;
+});
+
+test('snapshot: a running scan returns exactly the counter fields', async () => {
+  installCountSpy();
+  const S = freshSender();
+  const p = call('fs:scan', S, bigTree(), 'ss-2');
+  const reply = await snap(S, 'ss-2', 1);
+  assert.deepEqual(Object.keys(reply).sort(), ['bytes', 'count', 'currentPath', 'done', 'estimate', 'items', 'seq']);
+  assert.equal(reply.done, false);
+  assert.deepEqual(reply.count, { state: 'running', items: 0 });
+  assert.equal(reply.estimate, null);
+  assert.equal(reply.seq, 1);
+  await p;
+});
+
+test('snapshot: counters grow during a scan and are monotone', async () => {
+  installCountSpy();
+  const S = freshSender();
+  const dir = bigTree();
+  const p = call('fs:scan', S, dir, 'ss-3');
+  let finished = false;
+  p.then(() => { finished = true; });
+  const replies = [];
+  for (let i = 1; i < 100000 && !finished; i++) {
+    replies.push(await snap(S, 'ss-3', i));
+    await tick();
+  }
+  await p;
+  replies.push(await snap(S, 'ss-3', 999999));
+  const running = replies.filter((r) => r.done === false);
+  assert.ok(running.some((r) => r.items >= 1 && r.bytes > 0 && r.currentPath.startsWith(dir)));
+  for (let i = 1; i < running.length; i++) {
+    assert.ok(running[i].items >= running[i - 1].items);
+    assert.ok(running[i].bytes >= running[i - 1].bytes);
+  }
+  assert.deepEqual(replies[replies.length - 1], { seq: 999999, done: true });
+});
+
+test('snapshot: count updates are reflected', async () => {
+  installCountSpy();
+  const S = freshSender();
+  const p = call('fs:scan', S, bigTree(), 'ss-4');
+  starts[0].cb({ state: 'running', items: 42 });
+  assert.deepEqual((await snap(S, 'ss-4', 1)).count, { state: 'running', items: 42 });
+  starts[0].cb({ state: 'done', items: 99 });
+  assert.deepEqual((await snap(S, 'ss-4', 2)).count, { state: 'done', items: 99 });
+  starts[0].cb({ state: 'failed', items: 7 });
+  assert.deepEqual((await snap(S, 'ss-4', 3)).count, { state: 'failed', items: 7 });
+  await p;
+});
+
+test('snapshot: seq is echoed; a non-finite seq becomes 0; hostile scanIds are stale', async () => {
+  installCountSpy();
+  const S = freshSender();
+  const p = call('fs:scan', S, bigTree(), 'ss-5');
+  const seqs = [3, 0, '7', NaN, undefined, {}, null];
+  const want = [3, 0, 0, 0, 0, 0, 0];
+  for (let i = 0; i < seqs.length; i++) assert.equal((await snap(S, 'ss-5', seqs[i])).seq, want[i], String(seqs[i]));
+  for (const bad of [undefined, null, 5, {}, ['ss-5']]) {
+    assert.deepEqual(await snap(S, bad, 2), { seq: 2, stale: true });
+  }
+  await p;
+});
+
+test('snapshot: after the scan ended the id replies done; an older id replies stale', async () => {
+  installCountSpy();
+  const S = freshSender();
+  const dir = bigTree();
+  await call('fs:scan', S, dir, 'ss-6a');
+  assert.deepEqual(await snap(S, 'ss-6a', 1), { seq: 1, done: true });
+  await call('fs:scan', S, dir, 'ss-6b');
+  assert.deepEqual(await snap(S, 'ss-6a', 2), { seq: 2, stale: true });
+  assert.deepEqual(await snap(S, 'ss-6b', 3), { seq: 3, done: true });
+});
+
+test('snapshot: a superseded scan\'s id replies done after it unwound, the new id is running', async () => {
+  installCountSpy();
+  const S = freshSender();
+  const dir = bigTree();
+  const p1 = call('fs:scan', S, dir, 'ss-7a');
+  const p2 = call('fs:scan', S, dir, 'ss-7b');
+  await p1;
+  assert.deepEqual(await snap(S, 'ss-7a', 1), { seq: 1, done: true });
+  const b = await snap(S, 'ss-7b', 2);
+  assert.equal(b.done, false);
+  await p2;
+});
+
+test('snapshot: nothing for a destroyed window', async () => {
+  installCountSpy();
+  const S = freshSender();
+  const p = call('fs:scan', S, bigTree(), 'ss-8');
+  S.emit('destroyed');
+  assert.deepEqual(await snap(S, 'ss-8', 1), { seq: 1, stale: true });
+  await p;
+});
+
+test('snapshot: another window cannot read this scan', async () => {
+  installCountSpy();
+  const S = freshSender();
+  const B = freshSender();
+  const dir = bigTree();
+  const p = call('fs:scan', S, dir, 'ss-9');
+  assert.deepEqual(await snap(B, 'ss-9', 1), { seq: 1, stale: true });
+  const pb = call('fs:scan', B, dir, 'ss-9b');
+  assert.deepEqual(await snap(B, 'ss-9', 2), { seq: 2, stale: true });
+  await Promise.all([p, pb]);
+  assert.deepEqual(await snap(B, 'ss-9', 3), { seq: 3, stale: true });
+});
+
+test('snapshot: reply size does not grow with the tree', async () => {
+  installCountSpy();
+  const small = h.mkTmp('small');
+  for (let i = 0; i < 10; i++) fs.writeFileSync(path.join(small, 'f' + i), 'x');
+  const large = h.mkTmp('large');
+  for (let d = 0; d < 20; d++) {
+    fs.mkdirSync(path.join(large, 'd' + d));
+    for (let f = 0; f < 100; f++) fs.writeFileSync(path.join(large, 'd' + d, 'f' + f), 'x');
+  }
+  const midReply = async (dir, id) => {
+    const S = freshSender();
+    const p = call('fs:scan', S, dir, id);
+    const ctrl = h.existingState(S).scan.ctrl;
+    let reply = null;
+    h.cutAtVisit(ctrl, 5, () => { reply = h.handlers.get('fs:scanSnapshot')({ sender: S }, id, 1); });
+    await p;
+    return reply;
+  };
+  const a = await midReply(small, 'ss-10a');
+  const b = await midReply(large, 'ss-10b');
+  assert.deepEqual(Object.keys(a).sort(), Object.keys(b).sort());
+  const la = JSON.stringify(a).length;
+  const lb = JSON.stringify(b).length;
+  assert.ok(Math.abs(la - lb) <= Math.abs(a.currentPath.length - b.currentPath.length) + 16, `${la} vs ${lb}`);
+});
+
+test('snapshot: currentPath is cut to its last 1024 characters and the whole reply stays under 8 KiB', async () => {
+  installCountSpy();
+  const S = freshSender();
+  const p = call('fs:scan', S, bigTree(), 'ss-11');
+  const ctrl = h.existingState(S).scan.ctrl;
+  let reply = null;
+  h.cutAtVisit(ctrl, 5, () => {
+    ctrl.currentPath = 'a'.repeat(3072) + 'b'.repeat(1024);
+    reply = h.handlers.get('fs:scanSnapshot')({ sender: S }, 'ss-11', 1);
+  });
+  await p;
+  assert.equal(reply.currentPath, 'b'.repeat(1024));
+  assert.ok(JSON.stringify(reply).length <= 8192);
+});
+
+test('scan: the per-directory scan:progress message is gone', async () => {
+  installCountSpy();
+  const S = freshSender();
+  await call('fs:scan', S, fixture(), 'ss-12');
+  assert.equal(S.sent.filter((m) => m.channel === 'scan:progress').length, 0);
+  assert.equal(S.sent.length, 0);
+});
+
+test('snapshot: a never-scanned folder has estimate null after resolution', async () => {
+  installCountSpy();
+  const S = freshSender();
+  const p = call('fs:scan', S, bigTree(), 'ss-13');
+  await tick();
+  await tick();
+  assert.equal((await snap(S, 'ss-13', 1)).estimate, null);
+  await p;
+});

@@ -2,10 +2,12 @@
 const fs   = require('fs');
 const path = require('path');
 const { promisify } = require('util');
-const { ipcMain } = require('electron');
+const { ipcMain, app } = require('electron');
 const { stateFor, existingState } = require('../senderState');
 const { createCtrl, cancelScanCtrl } = require('../scanCtrl');
 const countPass = require('../countPass');
+const { createLastScans } = require('../lastScans');
+const { resolveEstimate } = require('../estimate');
 const { flattenTree, chunkCount, sliceChunk } = require('../treeTransfer');
 
 const readdirAsync = promisify(fs.readdir);
@@ -110,10 +112,6 @@ async function scanNode(nodePath, sender, scanId, ctrl, seenInodes) {
     }
 
     node.children.sort((a, b) => b.size - a.size);
-
-    try {
-      sender.send('scan:progress', { scanId, path: nodePath, size: node.size });
-    } catch (_) {}
   }
 
   return node;
@@ -126,10 +124,12 @@ function ownTransfer(event, scanId) {
 }
 
 module.exports = function registerScannerIpc() {
+  const lastScans = createLastScans(path.join(app.getPath('userData'), 'lastScans.json'));
+
   ipcMain.handle('fs:scan', async (event, dirPath, scanId) => {
     if (!scanId) scanId = `${Date.now()}`;
     const st   = stateFor(event.sender);
-    const scan = { id: scanId, ctrl: createCtrl(), count: { state: 'running', items: 0 }, stopCount() {} };
+    const scan = { id: scanId, ctrl: createCtrl(), count: { state: 'running', items: 0 }, estimate: null, stopCount() {} };
     if (st.scan) {
       cancelScanCtrl(st.scan.ctrl, 'superseded');
       st.scan.stopCount();
@@ -146,6 +146,7 @@ module.exports = function registerScannerIpc() {
         countStopped = true;
         countHandle.stop();
       };
+      resolveEstimate(dirPath, lastScans).then((e) => { scan.estimate = e; }, () => {});
       const seenInodes = new Set();
       const data = await scanNode(dirPath, event.sender, scanId, scan.ctrl, seenInodes);
       // A user cancel keeps the partial tree; superseded and window cancels discard it.
@@ -162,7 +163,29 @@ module.exports = function registerScannerIpc() {
       return { ok: false, error: err.message };
     } finally {
       scan.stopCount();
+      st.endedScanId = scanId;
     }
+  });
+
+  // Counters only: the reply never grows with the tree.
+  ipcMain.handle('fs:scanSnapshot', (event, scanId, seq) => {
+    const s = Number.isFinite(seq) ? seq : 0;
+    if (typeof scanId !== 'string') return { seq: s, stale: true };
+    const st = existingState(event.sender);
+    if (st && st.scan && st.scan.id === scanId) {
+      const { ctrl, count } = st.scan;
+      return {
+        seq: s,
+        items: ctrl.items,
+        bytes: ctrl.bytes,
+        currentPath: ctrl.currentPath.slice(-1024),
+        count: { state: count.state, items: count.items },
+        estimate: st.scan.estimate,
+        done: false,
+      };
+    }
+    if (st && st.endedScanId === scanId) return { seq: s, done: true };
+    return { seq: s, stale: true };
   });
 
   ipcMain.handle('fs:scanChunk', (event, scanId, index) => {
