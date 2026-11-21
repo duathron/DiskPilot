@@ -21,6 +21,8 @@ function align(bytes, block = 4096) {
 async function scanNode(nodePath, sender, scanId, ctrl, seenInodes) {
   if (ctrl.cancelled && ctrl.reason !== 'user') return null;
 
+  ctrl.items++;
+  ctrl.currentPath = nodePath;
   if (++ctrl.yieldCounter % 200 === 0)
     await new Promise(r => setImmediate(r));
 
@@ -52,6 +54,7 @@ async function scanNode(nodePath, sender, scanId, ctrl, seenInodes) {
     node.allocated = align(st.size);
     node.files     = 1;
     node.isSymlink = true;
+    ctrl.bytes += node.size;
     return node;
   }
 
@@ -71,6 +74,7 @@ async function scanNode(nodePath, sender, scanId, ctrl, seenInodes) {
       node.allocated = (st.blocks != null) ? st.blocks * 512 : align(st.size);
       node.files     = 1;
       node.ext       = path.extname(nodePath).toLowerCase().slice(1);
+      ctrl.bytes += node.size;
     }
     return node;
   }
