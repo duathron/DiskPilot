@@ -56,6 +56,7 @@ function fakeDt(over = {}) {
     scanChunk: async (id, i) => { log.chunks.push(i); const c = codec.sliceChunk(flat, i, 1); return { ok: true, ...c }; },
     releaseScan: (id) => { log.released.push(id); },
     cancelScan(id) { log.cancelled.push(id); },
+    scanSnapshot: async () => ({ seq: 1, stale: true }),
     saveSnapshotBegin: async (m) => ({ ok: true, uploadId: 'U1' }),
     saveSnapshotChunk: async (id, c) => { log.saved.push(c); return { ok: true }; },
     saveSnapshotCommit: async (id) => { log.committed.push(id); return { ok: true, id: 'snap-1', savedAt: 1 }; },
@@ -449,24 +450,6 @@ test('setToolbarBusy: Scan and Refresh stay usable only while stopping', () => {
   scan.setToolbarBusy(true);
   assert.equal(el.btnScan.disabled, true);
   assert.equal(el.btnRefresh.disabled, true);
-});
-
-test('progress: only events of the current scan, while scanning and not stopping, update the view', () => {
-  reset();
-  let handler;
-  fakeDt({ onScanProgress: (cb) => { handler = cb; } });
-  scan.setupScanProgress();
-  S.scanning = true; S.scanId = 'A';
-  handler({ scanId: 'A', path: '/p', size: 5 });
-  assert.equal(el.scanCurrentPath.textContent, '/p');
-  handler({ scanId: 'B', path: '/q', size: 9 });
-  assert.equal(el.scanCurrentPath.textContent, '/p');
-  S.stopping = true;
-  handler({ scanId: 'A', path: '/z', size: 9 });
-  assert.equal(el.scanCurrentPath.textContent, '/p');
-  S.stopping = false; S.scanning = false;
-  handler({ scanId: 'A', path: '/z', size: 9 });
-  assert.equal(el.scanCurrentPath.textContent, '/p');
 });
 
 // ── snapshots.js ─────────────────────────────────────────────────────────────
@@ -937,14 +920,6 @@ test('cancel: an older scan finishing its load does not make Cancel work on the 
   assert.deepEqual(S.tree, sampleTree());
 });
 
-test('progress: the handler is registered through onScanProgress', () => {
-  reset();
-  let handler = null;
-  fakeDt({ onScanProgress: (cb) => { handler = cb; } });
-  scan.setupScanProgress();
-  assert.equal(typeof handler, 'function');
-});
-
 // ── code gate round 1 ────────────────────────────────────────────────────────
 test('cancel: a reply before 3 s leaves no stale "Still stopping" notice behind', async () => {
   const { first, p } = await startPending();
@@ -1180,4 +1155,275 @@ test('cancel: an ok reply before 3 s leaves no stale "Still stopping" notice beh
   } finally {
     mock.timers.reset();
   }
+});
+
+// ── P2: polled progress ──────────────────────────────────────────────────────
+const fakeBar = () => {
+  const toggles = [];
+  el.scanProgressBar = { style: {}, classList: { toggle(n, f) { toggles.push([n, f]); } } };
+  return toggles;
+};
+const reply = (seq, o = {}) => ({
+  seq, items: 10, bytes: 20, currentPath: '/r/' + seq, count: { state: 'running', items: 0 }, estimate: null, done: false, ...o,
+});
+const scanningNow = (id = 'P', ms = 0) => { S.scanning = true; S.scanId = id; S.scanStart = Date.now() - ms; S.stopping = false; };
+
+test('progress: applySnapshot does not touch bar, label or path while S.stopping (P1 rule)', () => {
+  reset(); fakeDt(); fakeBar();
+  scanningNow();
+  el.scanCurrentSize.textContent = 'keep'; el.scanCurrentPath.textContent = '/keep';
+  const poll = scan.createPoll('P');
+  S.stopping = true;
+  assert.equal(scan.applySnapshot(poll, reply(4)), false);
+  assert.equal(el.scanCurrentSize.textContent, 'keep');
+  assert.equal(el.scanCurrentPath.textContent, '/keep');
+  assert.equal(el.scanProgressBar.style.width, undefined);
+  assert.equal(poll.lastSeq, 0);
+  reset();
+  assert.equal(S.stopping, false);
+});
+
+test('progress: poll.stop() is safe', async () => {
+  reset(); fakeDt();
+  const poll = scan.createPoll('x');
+  poll.stop(); poll.stop();
+  assert.equal(poll.stopped, true);
+  // an injected sleep that ignores the poll: the loop ends after stop() and the next check
+  scanningNow('x');
+  const p2 = scan.createPoll('x');
+  let sleeps = 0;
+  await scan.pollLoop(p2, { sleep: async () => { sleeps++; p2.stop(); }, now: Date.now });
+  assert.equal(sleeps, 1);
+  // stop() while the default sleep is pending ends it at once
+  const p3 = scan.createPoll('x');
+  const t0 = Date.now();
+  const loop = scan.pollLoop(p3);
+  await tick(5);
+  p3.stop();
+  await loop;
+  assert.ok(Date.now() - t0 < 200, `loop ended after ${Date.now() - t0} ms`);
+  S.scanning = false;
+});
+
+for (const variant of ['finished', 'failed', 'superseded']) {
+  test(`progress: when triggerScan leaves the scan (${variant}) no poll timer remains`, async () => {
+    reset();
+    let snapshots = 0;
+    const timers = () => process.getActiveResourcesInfo().filter((n) => n === 'Timeout').length;
+    const base = {
+      finished: {},
+      failed: { scan: async () => ({ ok: false, error: 'x' }) },
+      superseded: { scan: async () => { S.scanId = 'someone-else'; return { ok: false, cancelled: true }; } },
+    }[variant];
+    fakeDt({ ...base, scanSnapshot: async () => { snapshots++; return reply(snapshots); } });
+    fakeBar();
+    const before = timers();
+    await scan.triggerScan('/r');
+    assert.ok(timers() <= before, `${timers()} timers vs ${before} before`);
+    await tick(400);
+    assert.equal(snapshots, 0);
+    S.scanning = false;
+  });
+}
+
+test('progress: applySnapshot shows the label, path and an indeterminate bar for activity', () => {
+  reset(); fakeDt();
+  const toggles = fakeBar();
+  scanningNow();
+  const poll = scan.createPoll('P');
+  const ok = scan.applySnapshot(poll, reply(1, { items: 1234, bytes: 1500, currentPath: '/r/x' }));
+  assert.equal(ok, true);
+  assert.equal(el.scanCurrentSize.textContent, '1500 found · 1,234 files');
+  assert.equal(el.scanCurrentPath.textContent, '/r/x');
+  assert.equal(el.scanProgressBar.style.width, '');
+  assert.deepEqual(toggles.at(-1), ['indeterminate', true]);
+  assert.equal(statusLog.at(-1), 'Scanning… 1500 found · 1,234 files');
+});
+
+test('progress: applySnapshot with an exact count sets the percentage and clears indeterminate', () => {
+  reset(); fakeDt();
+  const toggles = fakeBar();
+  scanningNow();
+  const poll = scan.createPoll('P');
+  scan.applySnapshot(poll, reply(1, { items: 50, count: { state: 'done', items: 200 } }));
+  assert.equal(el.scanProgressBar.style.width, '25%');
+  assert.deepEqual(toggles.at(-1), ['indeterminate', false]);
+});
+
+test('progress: the bar is never 100 % from a snapshot', () => {
+  reset(); fakeDt(); fakeBar();
+  scanningNow();
+  const poll = scan.createPoll('P');
+  scan.applySnapshot(poll, reply(1, { items: 200, count: { state: 'done', items: 200 } }));
+  assert.equal(el.scanProgressBar.style.width, '99%');
+});
+
+test('progress: a reply with a lower seq is ignored, an equal seq is applied', () => {
+  reset(); fakeDt(); fakeBar();
+  scanningNow();
+  const poll = scan.createPoll('P');
+  assert.equal(scan.applySnapshot(poll, reply(5, { items: 10, currentPath: '/five' })), true);
+  assert.equal(scan.applySnapshot(poll, reply(3, { items: 99, currentPath: '/three' })), false);
+  assert.equal(el.scanCurrentPath.textContent, '/five');
+  assert.equal(poll.lastSeq, 5);
+  assert.equal(scan.applySnapshot(poll, reply(5, { items: 11, currentPath: '/five-b' })), true);
+  assert.equal(el.scanCurrentPath.textContent, '/five-b');
+});
+
+test('progress: done, stale and malformed replies change nothing', () => {
+  reset(); fakeDt(); fakeBar();
+  scanningNow();
+  el.scanCurrentSize.textContent = 'keep';
+  const poll = scan.createPoll('P');
+  for (const r of [{ seq: 9, done: true }, { seq: 9, stale: true }, null, undefined, {}, { seq: '9' }]) {
+    assert.equal(scan.applySnapshot(poll, r), false, JSON.stringify(r));
+  }
+  assert.equal(el.scanCurrentSize.textContent, 'keep');
+  assert.equal(poll.lastSeq, 0);
+});
+
+test('progress: a snapshot reply is only applied for the current scan id', () => {
+  reset(); fakeDt(); fakeBar();
+  scanningNow('scan-b');
+  el.scanCurrentPath.textContent = '/keep';
+  const poll = scan.createPoll('scan-a');
+  assert.equal(scan.applySnapshot(poll, reply(1)), false);
+  assert.equal(el.scanCurrentPath.textContent, '/keep');
+});
+
+test('progress: no update after the scan stopped', () => {
+  reset(); fakeDt(); fakeBar();
+  scanningNow();
+  const poll = scan.createPoll('P');
+  S.scanning = false;
+  el.scanCurrentPath.textContent = '/keep';
+  assert.equal(scan.applySnapshot(poll, reply(1)), false);
+  assert.equal(el.scanCurrentPath.textContent, '/keep');
+});
+
+test('progress: no update after poll.stop()', () => {
+  reset(); fakeDt(); fakeBar();
+  scanningNow();
+  el.scanCurrentPath.textContent = '/keep';
+  el.scanCurrentSize.textContent = 'keep';
+  const poll = scan.createPoll('P');
+  poll.stop();
+  assert.equal(scan.applySnapshot(poll, reply(1)), false);
+  assert.equal(el.scanCurrentPath.textContent, '/keep');
+  assert.equal(el.scanCurrentSize.textContent, 'keep');
+  assert.equal(el.scanProgressBar.style.width, undefined);
+  assert.equal(poll.lastSeq, 0);
+  S.scanning = false;
+});
+
+test('progress: the poll loop asks only after the sleep and handles each reply before sleeping', async () => {
+  reset();
+  const log = [];
+  const replies = [reply(1), reply(2), { seq: 3, done: true }];
+  fakeDt({ scanSnapshot: async (id, seq) => { log.push(['call', seq]); return replies[seq - 1]; } });
+  fakeBar();
+  scanningNow();
+  el.scanCurrentPath.textContent = '/start';
+  const poll = scan.createPoll('P');
+  await scan.pollLoop(poll, { sleep: async (ms) => { log.push(['sleep', ms, el.scanCurrentPath.textContent]); }, now: Date.now });
+  assert.deepEqual(log, [['sleep', 330, '/start'], ['call', 1], ['sleep', 330, '/r/1'], ['call', 2], ['sleep', 330, '/r/2'], ['call', 3]]);
+  assert.equal(scan.POLL_GAP_MS, 330);
+  S.scanning = false;
+});
+
+test('progress: the loop stops on a stale reply, and when the scan is cancelled or superseded', async () => {
+  const instant = { sleep: async () => {}, now: Date.now };
+  reset(); scanningNow();
+  let calls = 0;
+  fakeDt({ scanSnapshot: async (id, seq) => { calls++; return seq === 2 ? { seq, stale: true } : reply(seq); } }); fakeBar();
+  await scan.pollLoop(scan.createPoll('P'), instant);
+  assert.equal(calls, 2);
+  reset(); scanningNow(); calls = 0;
+  fakeDt({ scanSnapshot: async (id, seq) => { calls++; S.scanning = false; return reply(seq); } }); fakeBar();
+  await scan.pollLoop(scan.createPoll('P'), instant);
+  assert.equal(calls, 1);
+  reset(); scanningNow(); calls = 0;
+  fakeDt({ scanSnapshot: async (id, seq) => { calls++; S.scanId = 'other'; return reply(seq); } }); fakeBar();
+  await scan.pollLoop(scan.createPoll('P'), instant);
+  assert.equal(calls, 1);
+  S.scanning = false;
+});
+
+test('progress: the loop does not ask when the scan is already gone after the sleep', async () => {
+  reset(); scanningNow();
+  let calls = 0;
+  fakeDt({ scanSnapshot: async () => { calls++; return reply(1); } }); fakeBar();
+  await scan.pollLoop(scan.createPoll('P'), { sleep: async () => { S.scanning = false; }, now: Date.now });
+  assert.equal(calls, 0);
+  reset(); scanningNow();
+  await scan.pollLoop(scan.createPoll('P'), { sleep: async () => { S.scanId = 'other'; }, now: Date.now });
+  assert.equal(calls, 0);
+  S.scanning = false;
+});
+
+test('progress: a rejected snapshot call is skipped and polling goes on', async () => {
+  reset(); scanningNow();
+  let n = 0;
+  fakeDt({ scanSnapshot: async (id, seq) => { if (++n === 1) throw new Error('x'); return seq === 3 ? { seq, done: true } : reply(seq, { currentPath: '/ok' }); } });
+  fakeBar();
+  await scan.pollLoop(scan.createPoll('P'), { sleep: async () => {}, now: Date.now });
+  assert.equal(n, 3);
+  assert.equal(el.scanCurrentPath.textContent, '/ok');
+  S.scanning = false;
+});
+
+test('progress: request seq increases by one per call even when replies are ignored', async () => {
+  reset(); scanningNow();
+  const seqs = [];
+  const poll = scan.createPoll('P');
+  poll.lastSeq = 50;
+  fakeDt({ scanSnapshot: async (id, seq) => { seqs.push(seq); if (seqs.length === 3) poll.stop(); return reply(1); } });
+  fakeBar();
+  await scan.pollLoop(poll, { sleep: async () => {}, now: Date.now });
+  assert.deepEqual(seqs, [1, 2, 3]);
+  S.scanning = false;
+});
+
+test('scan: triggerScan polls during the scan and the bar is 100 % only once the result is in', async () => {
+  reset();
+  const gate = deferred();
+  const flat = codec.flattenTree(sampleTree());
+  fakeDt({
+    scan: () => gate.promise,
+    scanSnapshot: async (id, seq) => reply(seq, { items: 50, count: { state: 'done', items: 100 } }),
+  });
+  const toggles = fakeBar();
+  const p = scan.triggerScan('/r');
+  assert.equal(el.scanProgressBar.style.width, '');
+  assert.deepEqual(toggles.at(-1), ['indeterminate', true]);
+  assert.equal(el.scanCurrentSize.textContent, '');
+  await tick(450);
+  assert.equal(el.scanProgressBar.style.width, '50%');
+  assert.deepEqual(toggles.at(-1), ['indeterminate', false]);
+  gate.resolve({ ok: true, scanId: S.scanId, nodeCount: flat.nodes.length, chunkCount: codec.chunkCount(flat.nodes.length, 1) });
+  await p;
+  assert.equal(el.scanProgressBar.style.width, '100%');
+  assert.deepEqual(toggles.at(-1), ['indeterminate', false]);
+});
+
+test('scan: a failed scan call stops the poll', async () => {
+  reset();
+  let snapshots = 0;
+  fakeDt({ scan: async () => { throw new Error('boom'); }, scanSnapshot: async () => { snapshots++; return reply(snapshots); } });
+  fakeBar();
+  await scan.triggerScan('/r');
+  await tick(400);
+  assert.equal(snapshots, 0);
+});
+
+test('scan: the old progress listener, ETA and log10 bar are gone', () => {
+  const fsx = require('node:fs');
+  assert.equal('setupScanProgress' in scan, false);
+  const read = (f) => fsx.readFileSync(path.join(ROOT, f), 'utf8');
+  assert.equal(read('src/renderer/index.html').includes('scan-eta'), false);
+  for (const bad of ['onScanProgress', 'log10', '_etaText']) assert.equal(read('src/renderer/js/scan.js').includes(bad), false, bad);
+  assert.equal(read('src/renderer/js/app.js').includes('setupScanProgress'), false);
+  assert.equal(read('src/renderer/js/elements.js').includes('scanEta'), false);
+  assert.equal(read('src/renderer/css/states.css').includes('scan-eta'), false);
+  assert.ok(read('src/renderer/index.html').includes('id="scan-notice"'));
 });
