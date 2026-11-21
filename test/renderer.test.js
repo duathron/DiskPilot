@@ -1092,3 +1092,60 @@ test('compare: a loaded snapshot whose meta says partial is never compared, even
   assert.deepEqual(log.loadReleased, ['L-snap-p1', 'L-snap-p2']);
   assert.equal(compare.disabled, false);
 });
+
+test('compare: a partial first snapshot (older or newer by date) is refused as well', async () => {
+  for (const [ids, flagged] of [[['snap-q1', 'snap-q2'], 'snap-q1'], [['snap-q3', 'snap-q4'], 'snap-q4']]) {
+    reset();
+    putSnap(ids[0], 10, sampleTree());
+    putSnap(ids[1], 20, sampleTree());
+    snapStore[flagged].meta.partial = true;
+    const { compare, card } = await openCompare(listOf(...ids));
+    card.innerHTML = '';
+    globalThis.alerts.length = 0;
+    await compare.listeners.click();
+    assert.equal(card.innerHTML, '', flagged);
+    assert.deepEqual(globalThis.alerts, ['Partial scans cannot be compared.'], flagged);
+  }
+});
+
+test('compare: a failing load on either side neither throws nor renders nor alerts', async () => {
+  for (const failing of ['snap-r1', 'snap-r2']) {
+    reset();
+    putSnap('snap-r1', 10, sampleTree());
+    putSnap('snap-r2', 20, sampleTree());
+    const { compare, card } = await openCompare(listOf('snap-r1', 'snap-r2'), {
+      loadSnapshot: async (id) => (id === failing ? { ok: false, error: 'gone' } : loadReply(id)),
+    });
+    card.innerHTML = '';
+    globalThis.alerts.length = 0;
+    await assert.doesNotReject(compare.listeners.click());
+    assert.equal(card.innerHTML, '', failing);
+    assert.deepEqual(globalThis.alerts, [], failing);
+  }
+});
+
+test('scan: a rejection without a message says Unknown', async () => {
+  reset();
+  fakeDt({ scan: async () => { throw new Error(''); } });
+  await scan.triggerScan('/r');
+  assert.equal(statusLog.at(-1), 'Error: Unknown');
+});
+
+test('cancel: a rejecting scan call before 3 s leaves no stale "Still stopping" notice behind', async () => {
+  const first = deferred();
+  reset();
+  fakeDt({ scan: () => first.promise });
+  const p = scan.triggerScan('/r');
+  await tick();
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    scan.cancelScan();
+    mock.timers.tick(1000);
+    first.reject(new Error('late'));
+    await p;
+    mock.timers.tick(5000);
+    assert.equal(el.scanNotice.textContent, '');
+  } finally {
+    mock.timers.reset();
+  }
+});
