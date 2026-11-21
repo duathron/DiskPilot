@@ -1149,3 +1149,35 @@ test('cancel: a rejecting scan call before 3 s leaves no stale "Still stopping" 
     mock.timers.reset();
   }
 });
+
+test('compare: two complete snapshots render a diff table and raise no alert', async () => {
+  reset();
+  putSnap('snap-s1', 10, dir('root', [file('a', 5), file('b', 5)]));
+  putSnap('snap-s2', 20, dir('root', [file('a', 8), file('c', 3)]));
+  const { compare, card } = await openCompare(listOf('snap-s1', 'snap-s2'));
+  card.innerHTML = '';
+  globalThis.alerts.length = 0;
+  await assert.doesNotReject(compare.listeners.click());
+  assert.deepEqual(globalThis.alerts, []);
+  assert.match(card.innerHTML, /<table/);
+  assert.match(card.innerHTML, /DELETED/);
+  assert.match(card.innerHTML, /NEW/);
+});
+
+test('cancel: an ok reply before 3 s leaves no stale "Still stopping" notice behind', async () => {
+  const { first, p, id } = await startPending();
+  const { flat, reply } = partialReply(id);
+  globalThis.window.dt.scanChunk = async (sid, i) => ({ ok: true, ...codec.sliceChunk(flat, i, 1) });
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    scan.cancelScan();
+    mock.timers.tick(1000);
+    first.resolve(reply);
+    await p;
+    assert.equal(S.stopping, false);
+    mock.timers.tick(5000);
+    assert.equal(el.scanNotice.textContent, '');
+  } finally {
+    mock.timers.reset();
+  }
+});
