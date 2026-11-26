@@ -132,7 +132,7 @@ test('lastScans: write goes through a random-named temp file opened wx with mode
   }
   assert.notEqual(opens[0][1], opens[1][1]);
   const kinds = log.map((l) => l[0]);
-  assert.deepEqual(kinds.slice(0, 3), ['open', 'write', 'rename']);
+  assert.deepEqual(kinds.slice(0, 3), ['open', 'write', 'rename']); // fsync is not logged by this spy
   const renames = log.filter((l) => l[0] === 'rename');
   assert.equal(renames[0][1], opens[0][1]);
   assert.equal(renames[0][2], f);

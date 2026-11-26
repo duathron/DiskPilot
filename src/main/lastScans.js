@@ -61,17 +61,21 @@ function createLastScans(filePath, opts) {
   function write() {
     const tmp = filePath + '.tmp-' + crypto.randomBytes(4).toString('hex');
     let fd = null;
+    let created = false; // only a temp file this call created may be removed (EEXIST is not ours)
     try {
       fs.mkdirSync(path.dirname(filePath), { recursive: true });
       fd = fs.openSync(tmp, 'wx', 0o600);
-      fs.writeSync(fd, JSON.stringify(Object.fromEntries(map)));
+      created = true;
+      const buf = Buffer.from(JSON.stringify(Object.fromEntries(map)));
+      if (fs.writeSync(fd, buf) !== buf.length) throw new Error('short write');
+      fs.fsyncSync(fd);
       fs.closeSync(fd);
       fd = null;
       fs.renameSync(tmp, filePath);
       return true;
     } catch (_) {
       closeQuietly(fd);
-      try { fs.unlinkSync(tmp); } catch (_) {}
+      if (created) { try { fs.unlinkSync(tmp); } catch (_) {} }
       return false;
     }
   }
