@@ -91,3 +91,37 @@ test('estimate: statfs and lstat are asked about the resolved path and its paren
   assert.deepEqual(await resolveEstimate('/', spyStore, deps), { kind: 'volume', bytes: 60 * 4096 });
   assert.deepEqual(statfsArgs, ['/Volumes/X', '/']);
 });
+
+test('estimate: with no deps the default statfs runs on a real volume root and gives used bytes', { skip: process.platform === 'win32' }, async () => {
+  const r = await resolveEstimate('/', { get: () => undefined });
+  assert.notEqual(r, null);
+  assert.equal(r.kind, 'volume');
+  assert.ok(r.bytes > 0);
+});
+
+test('estimate: with no deps the default lstat tells a real mount point from its parent', { skip: process.platform === 'win32' }, async () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  let found = null;
+  for (const c of ['/dev', '/System/Volumes/Data', '/dev/shm', '/run', '/boot', '/mnt', '/home']) {
+    try {
+      const here = fs.lstatSync(c);
+      const up = fs.lstatSync(path.dirname(c));
+      const s = await fs.promises.statfs(c);
+      if (here.dev !== up.dev && (s.blocks - s.bfree) * s.bsize > 0) { found = c; break; }
+    } catch (_) { /* not on this machine */ }
+  }
+  if (!found) return;
+  const r = await resolveEstimate(found, { get: () => undefined });
+  assert.notEqual(r, null, found);
+  assert.equal(r.kind, 'volume');
+  assert.ok(r.bytes > 0);
+});
+
+test('estimate: a non-finite used size gives null, not a volume estimate', async () => {
+  const lstat = async () => ({ dev: 1 });
+  for (const bsize of [Infinity, -Infinity]) {
+    assert.equal(await resolveEstimate('/', store(), { statfs: async () => ({ blocks: 100, bfree: 40, bsize }), lstat }), null, String(bsize));
+  }
+  assert.deepEqual(await resolveEstimate('/', store(), { statfs: async () => ({ blocks: 100, bfree: 40, bsize: 4096 }), lstat }), { kind: 'volume', bytes: 60 * 4096 });
+});

@@ -1166,6 +1166,22 @@ const fakeBar = () => {
 const reply = (seq, o = {}) => ({
   seq, items: 10, bytes: 20, currentPath: '/r/' + seq, count: { state: 'running', items: 0 }, estimate: null, done: false, ...o,
 });
+// A throw inside pollLoop must fail by assertion, and a loop that does not stop on its stop
+// condition must fail by assertion after 25 sleeps instead of hanging the process.
+async function boundedLoop(poll, deps) {
+  if (!deps || !deps.sleep) return scan.pollLoop(poll, deps);
+  let n = 0;
+  const sleep = async (...a) => { if (++n > 25) assert.fail('pollLoop did not stop'); return deps.sleep(...a); };
+  try { await scan.pollLoop(poll, { ...deps, sleep }); } catch (e) {
+    if (e && e.name === 'AssertionError') throw e;
+    assert.fail('pollLoop threw: ' + (e && e.message));
+  }
+}
+const snapOk = (poll, r, now) => {
+  let out;
+  assert.doesNotThrow(() => { out = scan.applySnapshot(poll, r, now); }, JSON.stringify(r));
+  return out;
+};
 const scanningNow = (id = 'P', ms = 0) => { S.scanning = true; S.scanId = id; S.scanStart = Date.now() - ms; S.stopping = false; };
 
 test('progress: applySnapshot does not touch bar, label or path while S.stopping (P1 rule)', () => {
@@ -1192,12 +1208,12 @@ test('progress: poll.stop() is safe', async () => {
   scanningNow('x');
   const p2 = scan.createPoll('x');
   let sleeps = 0;
-  await scan.pollLoop(p2, { sleep: async () => { sleeps++; assert.doesNotThrow(() => p2.stop()); }, now: Date.now });
+  await boundedLoop(p2, { sleep: async () => { sleeps++; assert.doesNotThrow(() => p2.stop()); }, now: Date.now });
   assert.equal(sleeps, 1);
   // stop() while the default sleep is pending ends it at once
   const p3 = scan.createPoll('x');
   const t0 = Date.now();
-  const loop = scan.pollLoop(p3);
+  const loop = boundedLoop(p3);
   await tick(5);
   assert.doesNotThrow(() => p3.stop());
   const ended = await Promise.race([loop.then(() => true), tick(1000).then(() => false)]);
@@ -1278,7 +1294,7 @@ test('progress: done, stale and malformed replies change nothing', () => {
   el.scanCurrentSize.textContent = 'keep';
   const poll = scan.createPoll('P');
   for (const r of [{ seq: 9, done: true }, { seq: 9, stale: true }, null, undefined, {}, { seq: '9' }]) {
-    assert.equal(scan.applySnapshot(poll, r), false, JSON.stringify(r));
+    assert.equal(snapOk(poll, r), false, JSON.stringify(r));
   }
   assert.equal(el.scanCurrentSize.textContent, 'keep');
   assert.equal(poll.lastSeq, 0);
@@ -1327,7 +1343,7 @@ test('progress: the poll loop asks only after the sleep and handles each reply b
   scanningNow();
   el.scanCurrentPath.textContent = '/start';
   const poll = scan.createPoll('P');
-  await scan.pollLoop(poll, { sleep: async (ms) => { log.push(['sleep', ms, el.scanCurrentPath.textContent]); }, now: Date.now });
+  await boundedLoop(poll, { sleep: async (ms) => { log.push(['sleep', ms, el.scanCurrentPath.textContent]); }, now: Date.now });
   assert.deepEqual(log, [['sleep', 330, '/start'], ['call', 1], ['sleep', 330, '/r/1'], ['call', 2], ['sleep', 330, '/r/2'], ['call', 3]]);
   assert.equal(scan.POLL_GAP_MS, 330);
   S.scanning = false;
@@ -1338,15 +1354,15 @@ test('progress: the loop stops on a stale reply, and when the scan is cancelled 
   reset(); scanningNow();
   let calls = 0;
   fakeDt({ scanSnapshot: async (id, seq) => { calls++; return seq === 2 ? { seq, stale: true } : reply(seq); } }); fakeBar();
-  await scan.pollLoop(scan.createPoll('P'), instant);
+  await boundedLoop(scan.createPoll('P'), instant);
   assert.equal(calls, 2);
   reset(); scanningNow(); calls = 0;
   fakeDt({ scanSnapshot: async (id, seq) => { calls++; S.scanning = false; return reply(seq); } }); fakeBar();
-  await scan.pollLoop(scan.createPoll('P'), instant);
+  await boundedLoop(scan.createPoll('P'), instant);
   assert.equal(calls, 1);
   reset(); scanningNow(); calls = 0;
   fakeDt({ scanSnapshot: async (id, seq) => { calls++; S.scanId = 'other'; return reply(seq); } }); fakeBar();
-  await scan.pollLoop(scan.createPoll('P'), instant);
+  await boundedLoop(scan.createPoll('P'), instant);
   assert.equal(calls, 1);
   S.scanning = false;
 });
@@ -1355,10 +1371,10 @@ test('progress: the loop does not ask when the scan is already gone after the sl
   reset(); scanningNow();
   let calls = 0;
   fakeDt({ scanSnapshot: async () => { calls++; return reply(1); } }); fakeBar();
-  await scan.pollLoop(scan.createPoll('P'), { sleep: async () => { S.scanning = false; }, now: Date.now });
+  await boundedLoop(scan.createPoll('P'), { sleep: async () => { S.scanning = false; }, now: Date.now });
   assert.equal(calls, 0);
   reset(); scanningNow();
-  await scan.pollLoop(scan.createPoll('P'), { sleep: async () => { S.scanId = 'other'; }, now: Date.now });
+  await boundedLoop(scan.createPoll('P'), { sleep: async () => { S.scanId = 'other'; }, now: Date.now });
   assert.equal(calls, 0);
   S.scanning = false;
 });
@@ -1368,7 +1384,7 @@ test('progress: a rejected snapshot call is skipped and polling goes on', async 
   let n = 0;
   fakeDt({ scanSnapshot: async (id, seq) => { if (++n === 1) throw new Error('x'); return seq === 3 ? { seq, done: true } : reply(seq, { currentPath: '/ok' }); } });
   fakeBar();
-  await scan.pollLoop(scan.createPoll('P'), { sleep: async () => {}, now: Date.now });
+  await boundedLoop(scan.createPoll('P'), { sleep: async () => {}, now: Date.now });
   assert.equal(n, 3);
   assert.equal(el.scanCurrentPath.textContent, '/ok');
   S.scanning = false;
@@ -1381,7 +1397,7 @@ test('progress: request seq increases by one per call even when replies are igno
   poll.lastSeq = 50;
   fakeDt({ scanSnapshot: async (id, seq) => { seqs.push(seq); if (seqs.length === 3) poll.stop(); return reply(1); } });
   fakeBar();
-  await scan.pollLoop(poll, { sleep: async () => {}, now: Date.now });
+  await boundedLoop(poll, { sleep: async () => {}, now: Date.now });
   assert.deepEqual(seqs, [1, 2, 3]);
   S.scanning = false;
 });
@@ -1449,7 +1465,7 @@ test('progress: the default sleep waits POLL_GAP_MS between requests', async () 
   fakeDt({ scanSnapshot: async (id, seq) => { times.push(Date.now()); return seq === 3 ? { seq, done: true } : reply(seq); } });
   fakeBar();
   const t0 = Date.now();
-  await scan.pollLoop(scan.createPoll('P'));
+  await boundedLoop(scan.createPoll('P'));
   assert.equal(times.length, 3);
   assert.ok(times[0] - t0 >= scan.POLL_GAP_MS - 20, `first request after ${times[0] - t0} ms`);
   for (let i = 1; i < times.length; i++) assert.ok(times[i] - times[i - 1] >= scan.POLL_GAP_MS - 20, `gap ${times[i] - times[i - 1]} ms`);
@@ -1469,13 +1485,13 @@ test('progress: the loop runs only while the poll is live, before and after the 
     fakeDt({ scanSnapshot: async () => { calls++; return reply(1); } }); fakeBar();
     let poll = scan.createPoll('P');
     breakIt(poll);
-    await scan.pollLoop(poll, { sleep: async () => { sleeps++; } });
+    await boundedLoop(poll, { sleep: async () => { sleeps++; } });
     assert.deepEqual([name, sleeps, calls], [name, 0, 0]);
     // broken during the sleep: one sleep, no request
     reset(); scanningNow(); sleeps = 0; calls = 0;
     fakeDt({ scanSnapshot: async () => { calls++; return reply(1); } }); fakeBar();
     poll = scan.createPoll('P');
-    await scan.pollLoop(poll, { sleep: async () => { sleeps++; breakIt(poll); } });
+    await boundedLoop(poll, { sleep: async () => { sleeps++; breakIt(poll); } });
     assert.deepEqual([name, sleeps, calls], [name, 1, 0]);
   }
   S.scanning = false;

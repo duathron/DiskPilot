@@ -112,6 +112,19 @@ test('count: a dirent of unknown type gets one lstatSync and is descended if a d
   assert.deepEqual(lstats, ['/r', '/r/u']);
 });
 
+test('count: without onProgress the count is returned even when the interval has passed', () => {
+  const file = (name) => ({
+    name, isFile: () => true, isDirectory: () => false, isSymbolicLink: () => false,
+    isBlockDevice: () => false, isCharacterDevice: () => false, isFIFO: () => false, isSocket: () => false,
+  });
+  const fakeFs = {
+    lstatSync: () => ({ isDirectory: () => true }),
+    readdirSync: () => [file('a'), file('b'), file('c')],
+  };
+  let t = 0;
+  assert.equal(countItems('/r', { fs: fakeFs, intervalMs: 10, now: () => (t += 1000) }), 4);
+});
+
 test('count: a dirent that says it is a directory is descended without an lstat', () => {
   const dirent = (name, isDir) => ({
     name, isFile: () => !isDir, isDirectory: () => isDir, isSymbolicLink: () => false,

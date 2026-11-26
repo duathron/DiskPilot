@@ -15,7 +15,9 @@ const C = { state: 'running', items: 0 };
 const D = (n) => ({ state: 'done', items: n });
 const L = { kind: 'last', items: 1000, bytes: 5e9, date: 1700000000000 };
 const V = { kind: 'volume', bytes: 1000 };
-const view = (o) => progressView({ elapsedMs: 9000, items: 0, bytes: 0, count: C, estimate: null, prev: null, ...o });
+// A throw inside progressView must fail by assertion, not by an uncaught TypeError.
+const call = (o) => { let r; assert.doesNotThrow(() => { r = progressView(o); }); return r; };
+const view = (o) => call({ elapsedMs: 9000, items: 0, bytes: 0, count: C, estimate: null, prev: null, ...o });
 
 test('progressView: first 4999 ms with a running count is activity without %, even with an estimate', () => {
   assert.deepEqual(view({ elapsedMs: 4999, items: 1234, bytes: 1500, estimate: L }),
@@ -156,19 +158,19 @@ test('progressView: shape', () => {
 test('progressView: hostile input', () => {
   for (const items of [NaN, -5, 'x', undefined, null, Infinity]) {
     for (const bytes of [NaN, -1, 'y', undefined]) {
-      const r = progressView({ elapsedMs: undefined, items, bytes, count: undefined, estimate: undefined, prev: {} });
+      const r = call({ elapsedMs: undefined, items, bytes, count: undefined, estimate: undefined, prev: {} });
       assert.equal(r.mode, 'activity');
       assert.equal(r.pct, null);
       assert.equal(r.label, '0 found · 0 files');
     }
   }
-  assert.equal(progressView({}).mode, 'activity');
-  assert.equal(progressView({ elapsedMs: -9, items: 1, count: D(10), estimate: null, prev: { mode: 'exact', pct: 'a' } }).pct, 10);
+  assert.equal(call({}).mode, 'activity');
+  assert.equal(call({ elapsedMs: -9, items: 1, count: D(10), estimate: null, prev: { mode: 'exact', pct: 'a' } }).pct, 10);
 });
 
 test('progressView: a numeric string or an infinite elapsed time is not an elapsed time', () => {
   for (const elapsedMs of ['9000', Infinity, NaN, -1]) {
-    const r = progressView({ elapsedMs, items: 250, bytes: 1, count: C, estimate: L, prev: null });
+    const r = call({ elapsedMs, items: 250, bytes: 1, count: C, estimate: L, prev: null });
     assert.equal(r.mode, 'activity', String(elapsedMs));
   }
 });
@@ -214,7 +216,7 @@ test('progressView: a replay across the estimate -> exact switch shows the lower
 
 test('progressView: a missing or null count with an estimate is activity and does not throw', () => {
   for (const count of [undefined, null]) {
-    const r = progressView({ elapsedMs: 9000, items: 10, bytes: 10, count, estimate: L, prev: null });
+    const r = call({ elapsedMs: 9000, items: 10, bytes: 10, count, estimate: L, prev: null });
     assert.equal(r.mode, 'activity');
     assert.equal(r.pct, null);
   }
