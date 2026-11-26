@@ -165,3 +165,10 @@ test('progressView: hostile input', () => {
   assert.equal(progressView({}).mode, 'activity');
   assert.equal(progressView({ elapsedMs: -9, items: 1, count: D(10), estimate: null, prev: { mode: 'exact', pct: 'a' } }).pct, 10);
 });
+
+test('progressView: a numeric string or an infinite elapsed time is not an elapsed time', () => {
+  for (const elapsedMs of ['9000', Infinity, NaN, -1]) {
+    const r = progressView({ elapsedMs, items: 250, bytes: 1, count: C, estimate: L, prev: null });
+    assert.equal(r.mode, 'activity', String(elapsedMs));
+  }
+});

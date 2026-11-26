@@ -112,6 +112,24 @@ test('count: a dirent of unknown type gets one lstatSync and is descended if a d
   assert.deepEqual(lstats, ['/r', '/r/u']);
 });
 
+test('count: a dirent that says it is a directory is descended without an lstat', () => {
+  const dirent = (name, isDir) => ({
+    name, isFile: () => !isDir, isDirectory: () => isDir, isSymbolicLink: () => false,
+    isBlockDevice: () => false, isCharacterDevice: () => false, isFIFO: () => false, isSocket: () => false,
+  });
+  const lstats = [];
+  const fakeFs = {
+    lstatSync(p) { lstats.push(p); return { isDirectory: () => true }; },
+    readdirSync(p) {
+      if (p === '/r') return [dirent('d', true)];
+      if (p === '/r/d') return [dirent('f', false)];
+      throw new Error('unexpected ' + p);
+    },
+  };
+  assert.equal(countItems('/r', { fs: fakeFs }), 3);
+  assert.deepEqual(lstats, ['/r']);
+});
+
 test('count: an unknown-type dirent whose lstat fails is counted and not descended', () => {
   const unknown = { name: 'u', isFile: () => false, isDirectory: () => false, isSymbolicLink: () => false,
     isBlockDevice: () => false, isCharacterDevice: () => false, isFIFO: () => false, isSocket: () => false };
