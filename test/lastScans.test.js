@@ -416,3 +416,15 @@ test('lastScans: known-open: a store that fails to load is replaced by the next 
   b.put('/b', E(2));
   assert.deepEqual(Object.keys(onDisk(g)), [path.resolve('/b')]);
 });
+
+test('lastScans: a numeric-looking string, an overflowing number or null is not a valid size, item count or date', () => {
+  const f = fileIn(mkTmp());
+  // 1e999 parses to Infinity; JSON.stringify could not write it
+  fs.writeFileSync(f, '{"/ok":{"size":1,"items":1,"date":1},'
+    + '"/s1":{"size":"5","items":1,"date":1},"/s2":{"size":1e999,"items":1,"date":1},"/s3":{"size":null,"items":1,"date":1},'
+    + '"/i1":{"size":1,"items":"5","date":1},"/i2":{"size":1,"items":1e999,"date":1},"/i3":{"size":1,"items":null,"date":1},'
+    + '"/d1":{"size":1,"items":1,"date":"5"},"/d2":{"size":1,"items":1,"date":1e999},"/d3":{"size":1,"items":1,"date":null}}');
+  const s = createLastScans(f);
+  assert.deepEqual(s.get('/ok'), { size: 1, items: 1, date: 1 });
+  for (const k of ['/s1', '/s2', '/s3', '/i1', '/i2', '/i3', '/d1', '/d2', '/d3']) assert.equal(s.get(k), null, k);
+});
