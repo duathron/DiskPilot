@@ -211,3 +211,11 @@ test('progressView: a replay across the estimate -> exact switch shows the lower
   r = view({ elapsedMs: 7500, items: 1000, count: D(5000), estimate: est, prev });
   assert.equal(r.pct, 20);
 });
+
+test('progressView: a missing or null count with an estimate is activity and does not throw', () => {
+  for (const count of [undefined, null]) {
+    const r = progressView({ elapsedMs: 9000, items: 10, bytes: 10, count, estimate: L, prev: null });
+    assert.equal(r.mode, 'activity');
+    assert.equal(r.pct, null);
+  }
+});
