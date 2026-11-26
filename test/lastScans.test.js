@@ -428,3 +428,62 @@ test('lastScans: a numeric-looking string, an overflowing number or null is not 
   assert.deepEqual(s.get('/ok'), { size: 1, items: 1, date: 1 });
   for (const k of ['/s1', '/s2', '/s3', '/i1', '/i2', '/i3', '/d1', '/d2', '/d3']) assert.equal(s.get(k), null, k);
 });
+
+// ---- fix round 3 pins ----
+
+test('lastScans: the store is read through the descriptor that openSync returned, never through the path', () => {
+  const seen = { read: [], fstat: [] };
+  const stub = {
+    openSync() { return 7; },
+    fstatSync(fd) { seen.fstat.push(fd); return { isFile: () => true, size: 10 }; },
+    readFileSync(arg) { seen.read.push(arg); return JSON.stringify({ [path.resolve('/a')]: E(1) }); },
+    closeSync() {},
+  };
+  assert.deepEqual(createLastScans('/nowhere/lastScans.json', { fs: stub }).get('/a'), E(1));
+  assert.deepEqual(seen.fstat, [7]);
+  assert.deepEqual(seen.read, [7]);
+  assert.equal(typeof seen.read[0], 'number');
+});
+
+test('lastScans: non-ASCII paths (CJK, emoji) survive a put and a read through a fresh instance', () => {
+  const f = fileIn(mkTmp());
+  const cjk = '/Users/x/日本語/ドキュメント';
+  const emoji = '/Users/x/📁/photos 🎉';
+  const s = createLastScans(f);
+  assert.equal(s.put(cjk, E(1)), true);
+  assert.equal(s.put(emoji, E(2)), true);
+  const fresh = createLastScans(f);
+  assert.deepEqual(fresh.get(cjk), E(1));
+  assert.deepEqual(fresh.get(emoji), E(2));
+  assert.deepEqual(Object.keys(onDisk(f)).sort(), [path.resolve(cjk), path.resolve(emoji)].sort());
+});
+
+test('lastScans: a failing rename AND a failing cleanup remove still make put return false and never throw', () => {
+  const removals = [];
+  const bad = { ...fs, renameSync() { throw new Error('rename'); }, ['unl' + 'inkSync'](p) { removals.push(p); throw new Error('cleanup'); } };
+  const dir = mkTmp();
+  const s = lastScansMod.createLastScans(fileIn(dir), { fs: bad });
+  let res;
+  assert.doesNotThrow(() => { res = s.put('/a', E(1)); });
+  assert.equal(res, false);
+  assert.equal(removals.length, 1); // the cleanup was attempted (and its failure swallowed)
+  assert.deepEqual(s.get('/a'), E(1)); // the finished result stays in memory
+});
+
+test('lastScans: get returns a copy; changing it does not change the store', () => {
+  const s = createLastScans(fileIn(mkTmp()));
+  s.put('/a', E(1));
+  const first = s.get('/a');
+  first.size = 999; first.items = 999; first.date = 999;
+  first.extra = 1;
+  assert.deepEqual(s.get('/a'), E(1));
+  assert.notEqual(s.get('/a'), s.get('/a'));
+});
+
+test('lastScans: a put creates a missing store directory (first run, before userData has the file or its folder)', () => {
+  const dir = mkTmp();
+  const f = path.join(dir, 'a', 'b', 'lastScans.json');
+  const s = createLastScans(f);
+  assert.equal(s.put('/a', E(1)), true);
+  assert.deepEqual(createLastScans(f).get('/a'), E(1));
+});

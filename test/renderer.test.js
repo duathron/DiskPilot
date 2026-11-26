@@ -1507,3 +1507,82 @@ test('progress: the bar holds its percentage between snapshots (the previous vie
   assert.equal(el.scanProgressBar.style.width, '60%');
   assert.equal(poll.prev.pct, 60);
 });
+
+// ---- fix round 3 pins ----
+
+test('scan: when the result arrives, the bar is 100 % and not indeterminate, with no snapshot before it and with a last snapshot that had no percentage', async () => {
+  for (const withSnapshot of [false, true]) {
+    reset();
+    const gate = deferred();
+    const flat = codec.flattenTree(sampleTree());
+    fakeDt({
+      scan: () => gate.promise,
+      // activity view: pct null, so the poll leaves the bar indeterminate
+      scanSnapshot: async (id, seq) => reply(seq, { items: 5, count: { state: 'running', items: 0 }, estimate: null }),
+    });
+    const toggles = fakeBar();
+    const p = scan.triggerScan('/r');
+    if (withSnapshot) {
+      await tick(450);
+      assert.equal(el.scanCurrentSize.textContent !== '', true, 'a snapshot was applied');
+      assert.equal(el.scanProgressBar.style.width, '');
+    }
+    assert.deepEqual(toggles.at(-1), ['indeterminate', true], 'before the result the bar is indeterminate');
+    gate.resolve({ ok: true, scanId: S.scanId, nodeCount: flat.nodes.length, chunkCount: codec.chunkCount(flat.nodes.length, 1) });
+    await p;
+    assert.equal(el.scanProgressBar.style.width, '100%', 'snapshot ' + withSnapshot);
+    assert.deepEqual(toggles.at(-1), ['indeterminate', false], 'snapshot ' + withSnapshot);
+  }
+});
+
+test('progress: applySnapshot without a now argument measures elapsed time against the current clock', () => {
+  reset(); fakeDt(); fakeBar();
+  const poll = scan.createPoll('P');
+  const est = { kind: 'last', items: 1000, date: 1 };
+  const snap = { items: 250, count: { state: 'running', items: 0 }, estimate: est };
+  scanningNow('P', 6000); // started 6 s ago: past the 5 s mark
+  assert.equal(scan.applySnapshot(poll, reply(1, snap)), true);
+  assert.equal(poll.prev.mode, 'estimate');
+  // control: started just now, the same reply is still activity
+  scanningNow('P', 0);
+  const poll2 = scan.createPoll('P');
+  assert.equal(scan.applySnapshot(poll2, reply(1, snap)), true);
+  assert.equal(poll2.prev.mode, 'activity');
+});
+
+test('scan: a poll loop that fails (the bar cannot be updated) is swallowed and never becomes an unhandled rejection', async () => {
+  reset();
+  const gate = deferred();
+  const flat = codec.flattenTree(sampleTree());
+  fakeDt({ scan: () => gate.promise, scanSnapshot: async (id, seq) => reply(seq) });
+  let broken = false;
+  el.scanProgressBar = { style: {}, classList: { toggle() { if (broken) throw new Error('bar gone'); } } };
+  const unhandled = [];
+  const onUnhandled = (e) => unhandled.push(e);
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    const p = scan.triggerScan('/r');
+    broken = true; // from now on the first poll's applySnapshot throws inside pollLoop
+    await tick(450);
+    await tick(20);
+    assert.deepEqual(unhandled.map((e) => e && e.message), []);
+    broken = false;
+    gate.resolve({ ok: true, scanId: S.scanId, nodeCount: flat.nodes.length, chunkCount: codec.chunkCount(flat.nodes.length, 1) });
+    await p;
+    await tick(20);
+    assert.deepEqual(unhandled.map((e) => e && e.message), []);
+  } finally {
+    process.removeListener('unhandledRejection', onUnhandled);
+  }
+});
+
+test('progress: every snapshot request carries the poll\'s own scanId and a rising seq', async () => {
+  reset(); scanningNow('the-id');
+  const asked = [];
+  const poll = scan.createPoll('the-id');
+  fakeDt({ scanSnapshot: async (id, seq) => { asked.push([id, seq]); if (seq === 3) poll.stop(); return reply(seq); } });
+  fakeBar();
+  await boundedLoop(poll, { sleep: async () => {} });
+  assert.deepEqual(asked, [['the-id', 1], ['the-id', 2], ['the-id', 3]]);
+  S.scanning = false;
+});

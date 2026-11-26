@@ -449,3 +449,20 @@ test('startCount: a terminate that never settles does not block stop(), the scan
   made[0].emit('message', { items: 3 });
   assert.deepEqual(u, []);
 });
+
+test('count: without a now option the real clock (Date.now) drives the progress cadence', () => {
+  const r = basicTree();
+  const realNow = Date.now;
+  let t = 0;
+  const seen = [];
+  let total;
+  Date.now = () => (t += 1000);
+  try {
+    total = countItems(r, { onProgress: (n) => seen.push(n) });
+  } finally {
+    Date.now = realNow;
+  }
+  assert.equal(total, 7);
+  assert.equal(seen.length, 4);
+  assert.equal(seen[seen.length - 1], total);
+});

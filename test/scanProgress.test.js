@@ -685,3 +685,16 @@ test('snapshot: a second scan of the same folder carries a last-scan estimate', 
   assert.deepEqual(reply.estimate, { kind: 'last', items: first.nodeCount, bytes: e.size, date: e.date });
   await p;
 });
+
+// ---- fix round 3 pins ----
+
+test('snapshot: a numeric scanId that equals the running scan\'s numeric id is stale, while the scan runs and after it ended', async () => {
+  installCountSpy();
+  const S = freshSender();
+  const p = call('fs:scan', S, bigTree(), 4242);
+  assert.equal(h.existingState(S).scan.id, 4242); // the scan really runs under the numeric id
+  assert.deepEqual(await snap(S, 4242, 3), { seq: 3, stale: true });
+  assert.equal(await snap(S, '4242', 4).then((r) => r.stale), true); // and the string form is not that id either
+  await p;
+  assert.deepEqual(await snap(S, 4242, 5), { seq: 5, stale: true });
+});

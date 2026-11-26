@@ -221,3 +221,22 @@ test('progressView: a missing or null count with an estimate is activity and doe
     assert.equal(r.pct, null);
   }
 });
+
+// ---- fix round 3 pins ----
+
+test('progressView: a last-scan estimate of exactly one item is a usable reference', () => {
+  const one = { kind: 'last', items: 1, bytes: 5, date: 1700000000000 };
+  const a = view({ items: 1, estimate: one });
+  assert.equal(a.mode, 'estimate');
+  assert.equal(a.pct, 99);
+  assert.equal(a.label, '~ 99 % (based on last scan, 1700000000000)');
+  assert.equal(view({ items: 2, estimate: one }).mode, 'about');
+  // control: zero items is still not a reference
+  assert.equal(view({ items: 1, estimate: { ...one, items: 0 } }).mode, 'activity');
+});
+
+test('progressView: called with no argument it returns the activity view instead of throwing', () => {
+  let r;
+  assert.doesNotThrow(() => { r = progressView(); });
+  assert.deepEqual(r, { mode: 'activity', pct: null, label: '0 found · 0 files' });
+});

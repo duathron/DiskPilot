@@ -99,23 +99,42 @@ test('estimate: with no deps the default statfs runs on a real volume root and g
   assert.ok(r.bytes > 0);
 });
 
-test('estimate: with no deps the default lstat tells a real mount point from its parent', { skip: process.platform === 'win32' }, async () => {
+// A real mount point (its dev differs from its parent's and it reports used bytes), or null on this host.
+async function findMountPoint() {
   const fs = require('node:fs');
   const path = require('node:path');
-  let found = null;
   for (const c of ['/dev', '/System/Volumes/Data', '/dev/shm', '/run', '/boot', '/mnt', '/home']) {
     try {
       const here = fs.lstatSync(c);
       const up = fs.lstatSync(path.dirname(c));
       const s = await fs.promises.statfs(c);
-      if (here.dev !== up.dev && (s.blocks - s.bfree) * s.bsize > 0) { found = c; break; }
+      if (here.dev !== up.dev && (s.blocks - s.bfree) * s.bsize > 0) return c;
     } catch (_) { /* not on this machine */ }
   }
-  if (!found) return;
+  return null;
+}
+
+test('estimate: with no deps the default lstat tells a real mount point from its parent', { skip: process.platform === 'win32' }, async (t) => {
+  const found = await findMountPoint();
+  if (!found) return t.skip('skipped: no mount point');
   const r = await resolveEstimate(found, { get: () => undefined });
   assert.notEqual(r, null, found);
   assert.equal(r.kind, 'volume');
   assert.ok(r.bytes > 0);
+});
+
+test('estimate: with no deps a symlink to a mount point is not a volume root (default lstat does not follow it)', { skip: process.platform === 'win32' }, async (t) => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const found = await findMountPoint();
+  if (!found) return t.skip('skipped: no mount point');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'diskpilot-test-est-'));
+  const link = path.join(dir, 'to-mount');
+  fs.symlinkSync(found, link);
+  assert.equal(await resolveEstimate(link, { get: () => undefined }), null, link + ' -> ' + found);
+  // control: the mount point itself is a volume root
+  assert.equal((await resolveEstimate(found, { get: () => undefined })).kind, 'volume');
 });
 
 test('estimate: a non-finite used size gives null, not a volume estimate', async () => {
