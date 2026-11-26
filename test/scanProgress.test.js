@@ -302,6 +302,24 @@ test('count lifecycle: real worker threads are gone after every exit path', asyn
   await p3;
 });
 
+test('count lifecycle: a count worker whose terminate never settles does not hold the scan reply (known residual)', async () => {
+  const { EventEmitter } = require('node:events');
+  const made = [];
+  class HangFake extends EventEmitter {
+    constructor() { super(); made.push(this); this.terminated = 0; }
+    terminate() { this.terminated++; return new Promise(() => {}); }
+  }
+  countPass.startCount = (root, cb) => realStartCount(root, cb, { Worker: HangFake });
+  const dir = bigTree();
+  const S = freshSender();
+  const res = await call('fs:scan', S, dir, 'hang-1');
+  assert.equal(res.ok, true);
+  assert.equal(res.nodeCount, countItemsSync(dir));
+  assert.equal(made.length, 1);
+  assert.equal(made[0].terminated, 1);
+  assert.equal(countPass.activeCount(), 0);
+});
+
 // ---- Task 7: fs:scanSnapshot ----
 // A throw inside the handler must fail by assertion, not by an uncaught TypeError.
 const snapSync = (S, id, seq) => {

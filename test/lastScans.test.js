@@ -323,3 +323,96 @@ test('lastScans: a file with more than the cap is trimmed on load, before any pu
   assert.equal(s.get('/k5'), null);
   for (const k of ['/k6', '/k7', '/k8']) assert.ok(s.get(k), k);
 });
+
+// ---- fix round 1 pins ----
+
+// A stub fs for the trust-boundary read: no real file is touched.
+function stubReadFs(stat) {
+  const calls = { read: 0, closed: [] };
+  const stub = {
+    openSync() { return 7; },
+    fstatSync() { return stat; },
+    readFileSync() { calls.read++; return JSON.stringify({ [path.resolve('/a')]: E(1) }); },
+    closeSync(fd) { calls.closed.push(fd); },
+  };
+  return { stub, calls };
+}
+
+test('lastScans: a descriptor that fstat reports as not a regular file is never read, whatever its size', () => {
+  for (const size of [0, 10]) {
+    const { stub, calls } = stubReadFs({ isFile: () => false, size });
+    assert.equal(createLastScans('/nowhere/lastScans.json', { fs: stub }).get('/a'), null, 'size ' + size);
+    assert.equal(calls.read, 0, 'size ' + size);
+    assert.deepEqual(calls.closed, [7]);
+  }
+  // control: the same stub reporting a regular file is read
+  const ctl = stubReadFs({ isFile: () => true, size: 10 });
+  assert.deepEqual(createLastScans('/nowhere/lastScans.json', { fs: ctl.stub }).get('/a'), E(1));
+  assert.equal(ctl.calls.read, 1);
+});
+
+test('lastScans: a short write makes put false and leaves the old store file and no temp file behind', () => {
+  const dir = mkTmp();
+  const f = fileIn(dir);
+  createLastScans(f).put('/a', E(1));
+  const before = fs.readFileSync(f);
+  const short = { ...fs, writeSync(fd, data) { const b = Buffer.from(data); fs.writeSync(fd, b, 0, b.length - 1); return b.length - 1; } };
+  const s = createLastScans(f, { fs: short });
+  assert.equal(s.put('/b', E(2)), false);
+  assert.ok(fs.readFileSync(f).equals(before));
+  assert.deepEqual(fs.readdirSync(dir).filter((n) => n.includes('.tmp-')), []);
+});
+
+test('lastScans: the temp file is fsynced after the write and before the rename, on the descriptor that was written', () => {
+  const f = fileIn(mkTmp());
+  const log = [];
+  const spy = {
+    ...fs,
+    writeSync(fd, ...a) { log.push(['write', fd]); return fs.writeSync(fd, ...a); },
+    fsyncSync(fd) { log.push(['fsync', fd]); return fs.fsyncSync(fd); },
+    closeSync(fd) { log.push(['close', fd]); return fs.closeSync(fd); },
+    renameSync(a, b) { log.push(['rename']); return fs.renameSync(a, b); },
+  };
+  assert.equal(createLastScans(f, { fs: spy }).put('/a', E(1)), true);
+  assert.deepEqual(log.map((l) => l[0]), ['write', 'fsync', 'close', 'rename']);
+  assert.equal(log[1][1], log[0][1]);
+  assert.equal(log[2][1], log[0][1]);
+  // a failing fsync is a failed put that leaves the old file intact
+  const g = fileIn(mkTmp());
+  createLastScans(g).put('/a', E(1));
+  const before = fs.readFileSync(g);
+  const bad = { ...fs, fsyncSync() { throw new Error('fsync'); } };
+  assert.equal(createLastScans(g, { fs: bad }).put('/b', E(2)), false);
+  assert.ok(fs.readFileSync(g).equals(before));
+});
+
+test('lastScans: an EEXIST on the temp file removes nothing; a failure after the temp file was created removes it', () => {
+  const unlinks = [];
+  const eexist = { ...fs, openSync(p, flags, mode) { if (flags === 'wx') throw Object.assign(new Error('exists'), { code: 'EEXIST' }); return fs.openSync(p, flags, mode); },
+    unlinkSync(p) { unlinks.push(p); } };
+  assert.equal(createLastScans(fileIn(mkTmp()), { fs: eexist }).put('/a', E(1)), false);
+  assert.deepEqual(unlinks, []);
+  const made = [];
+  const failing = { ...fs, openSync(p, flags, mode) { const fd = fs.openSync(p, flags, mode); if (flags === 'wx') made.push(p); return fd; },
+    writeSync() { throw new Error('disk full'); }, unlinkSync(p) { unlinks.push(p); fs.unlinkSync(p); } };
+  assert.equal(createLastScans(fileIn(mkTmp()), { fs: failing }).put('/a', E(1)), false);
+  assert.deepEqual(unlinks, made);
+  assert.equal(made.length, 1);
+});
+
+test('lastScans: known-open: a store that fails to load is replaced by the next put, and two instances overwrite each other', () => {
+  const MAX = 4 * 1024 * 1024;
+  const body = JSON.stringify({ [path.resolve('/old')]: E(1) });
+  const f = fileIn(mkTmp());
+  fs.writeFileSync(f, body + ' '.repeat(MAX - body.length + 1)); // over the cap: not loaded
+  assert.equal(createLastScans(f).put('/new', E(2)), true);
+  assert.deepEqual(Object.keys(onDisk(f)), [path.resolve('/new')]);
+  // last writer wins
+  const g = fileIn(mkTmp());
+  const a = createLastScans(g);
+  const b = createLastScans(g);
+  a.get('/x'); b.get('/x');
+  a.put('/a', E(1));
+  b.put('/b', E(2));
+  assert.deepEqual(Object.keys(onDisk(g)), [path.resolve('/b')]);
+});

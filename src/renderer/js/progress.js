@@ -5,6 +5,8 @@
 // mode 'about'    : more than the reference was found, no percentage
 // mode 'activity' : no honest percentage yet, only what has been found
 // pct is never above 99; 100 % belongs to the finished result, which the caller shows.
+// Owner rule: "as soon as the real data is captured, the display shows it" - so the switch from
+// estimate to exact may lower the bar (53 % -> 18 %); held() only keeps the bar within one mode.
 import { fmt, fmtDate } from './format.js';
 
 const ESTIMATE_AFTER_MS = 5000;

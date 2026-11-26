@@ -172,3 +172,42 @@ test('progressView: a numeric string or an infinite elapsed time is not an elaps
     assert.equal(r.mode, 'activity', String(elapsedMs));
   }
 });
+
+// ---- fix round 1 pins ----
+
+test('progressView: the labels show the floor of the percentage, never a rounded-up value', () => {
+  for (const [pct, want] of [[98.9, 98], [12.5, 12], [12.6, 12]]) {
+    const n = Math.round(pct * 10); // items out of 1000 -> pct
+    const exact = view({ items: n, count: D(1000) });
+    assert.equal(exact.pct, pct);
+    assert.ok(exact.label.startsWith(`${want} % · `), exact.label);
+    const last = view({ items: n, estimate: { ...L, items: 1000 } });
+    assert.equal(last.pct, pct);
+    assert.ok(last.label.startsWith(`~ ${want} % (based on last scan`), last.label);
+    const vol = view({ items: 0, bytes: n, estimate: V });
+    assert.equal(vol.pct, pct);
+    assert.equal(vol.label, `~ ${want} % of used disk space`);
+  }
+});
+
+test('progressView: a replay across the estimate -> exact switch shows the lower exact value, then holds it', () => {
+  const est = { kind: 'last', items: 1500, bytes: 5e9, date: 1700000000000 };
+  let prev = null;
+  // count still running: 800 of the last scan's 1500 items is 53 %
+  let r = view({ elapsedMs: 6000, items: 800, count: C, estimate: est, prev });
+  assert.equal(r.mode, 'estimate');
+  assert.equal(Math.floor(r.pct), 53);
+  prev = r;
+  // the count finishes at 5000 items: 800 / 5000 = 16 %, shown although lower than 53
+  r = view({ elapsedMs: 6500, items: 800, count: D(5000), estimate: est, prev });
+  assert.equal(r.mode, 'exact');
+  assert.equal(r.pct, 16);
+  assert.ok(r.label.startsWith('16 % · '), r.label);
+  prev = r;
+  // inside the exact mode the value is held against a dip and grows with progress
+  r = view({ elapsedMs: 7000, items: 700, count: D(5000), estimate: est, prev });
+  assert.equal(r.pct, 16);
+  prev = r;
+  r = view({ elapsedMs: 7500, items: 1000, count: D(5000), estimate: est, prev });
+  assert.equal(r.pct, 20);
+});

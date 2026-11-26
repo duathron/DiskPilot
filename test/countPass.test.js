@@ -400,3 +400,39 @@ test('startCount: a worker file that does not exist yields failed (broken packag
   assert.equal(u.length, 1);
   assert.equal(u[0].state, 'failed');
 });
+
+// ---- fix round 1 pins ----
+const KNOWN_TYPES = ['isDirectory', 'isFile', 'isSymbolicLink', 'isBlockDevice', 'isCharacterDevice', 'isFIFO', 'isSocket'];
+function typedDirent(name, kind) {
+  const d = { name };
+  for (const k of KNOWN_TYPES) d[k] = () => k === kind;
+  return d;
+}
+
+test('count: a dirent of each known type gets no lstat, an unknown-type dirent exactly one', () => {
+  const run = (kind) => {
+    const lstats = [];
+    const fakeFs = {
+      lstatSync(p) { lstats.push(p); return { isDirectory: () => true }; },
+      readdirSync(p) { return p === '/r' ? [typedDirent('x', kind)] : []; },
+    };
+    countItems('/r', { fs: fakeFs });
+    return lstats.filter((p) => p !== '/r').length; // the root lstat is not a dirent lstat
+  };
+  for (const kind of KNOWN_TYPES) assert.equal(run(kind), 0, kind);
+  assert.equal(run(null), 1);
+});
+
+test('startCount: a terminate that never settles does not block stop(), the scan or activeCount', () => {
+  const { Fake, made } = makeFake();
+  Fake.prototype.terminate = function () { this.terminated++; return new Promise(() => {}); };
+  const { u, cb } = collect();
+  const before = activeCount();
+  const h = startCount('/x', cb, { Worker: Fake });
+  assert.equal(activeCount(), before + 1);
+  ok(() => h.stop()); // returns synchronously
+  assert.equal(made[0].terminated, 1);
+  assert.equal(activeCount(), before);
+  made[0].emit('message', { items: 3 });
+  assert.deepEqual(u, []);
+});
