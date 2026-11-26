@@ -118,8 +118,8 @@ test('count: without onProgress the count is returned even when the interval has
     isBlockDevice: () => false, isCharacterDevice: () => false, isFIFO: () => false, isSocket: () => false,
   });
   const fakeFs = {
-    lstatSync: () => ({ isDirectory: () => true }),
-    readdirSync: () => [file('a'), file('b'), file('c')],
+    lstatSync: (p) => ({ isDirectory: () => p === '/r' }),
+    readdirSync: (p) => (p === '/r' ? [file('a'), file('b'), file('c')] : []),
   };
   let t = 0;
   assert.equal(countItems('/r', { fs: fakeFs, intervalMs: 10, now: () => (t += 1000) }), 4);
