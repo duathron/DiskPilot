@@ -129,7 +129,7 @@ module.exports = function registerScannerIpc() {
   ipcMain.handle('fs:scan', async (event, dirPath, scanId) => {
     if (!scanId) scanId = `${Date.now()}`;
     const st   = stateFor(event.sender);
-    const scan = { id: scanId, ctrl: createCtrl(), count: { state: 'running', items: 0 }, estimate: null, stopCount() {} };
+    const scan = { id: scanId, ctrl: createCtrl(), count: { state: 'running', items: 0 }, estimate: null };
     if (st.scan) {
       cancelScanCtrl(st.scan.ctrl, 'superseded');
       st.scan.stopCount();
