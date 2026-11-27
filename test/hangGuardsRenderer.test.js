@@ -20,9 +20,9 @@ test('progress: the poll loop sleeps before every request (bounded, fails by ass
   S.scanning = true; S.scanId = 'P'; S.scanStart = Date.now(); S.stopping = false;
   let sleeps = 0;
   let calls = 0;
-  globalThis.window = { dt: { scanSnapshot: async (id, seq) => { calls++; return calls >= 5 ? { seq, done: true } : { seq, items: 1, bytes: 1, currentPath: '/p', count: { state: 'running', items: 0 }, estimate: null, done: false }; } } };
-  const poll = scan.createPoll('P');
-  await scan.pollLoop(poll, { sleep: async () => { sleeps++; } });
+  const poll = scan.createPoll('P'); // the fakes stop it after 8 requests or sleeps, so a loop that ignores `done` ends here by assertion
+  globalThis.window = { dt: { scanSnapshot: async (id, seq) => { calls++; if (calls > 8) poll.stop(); return calls >= 5 ? { seq, done: true } : { seq, items: 1, bytes: 1, currentPath: '/p', count: { state: 'running', items: 0 }, estimate: null, done: false }; } } };
+  await scan.pollLoop(poll, { sleep: async () => { sleeps++; if (sleeps > 8) poll.stop(); } });
   assert.equal(calls, 5);
   assert.equal(sleeps, 5);
   S.scanning = false;

@@ -172,17 +172,20 @@ test('delete: the incomplete count is only computed for a partial tree', async (
 // ---- fix round 5 pins: the scan view's ids and its indeterminate bar rule ----
 const readSrc = (f) => require('node:fs').readFileSync(path.join(ROOT, f), 'utf8');
 
-test('scan view: elements.js reads the four scan ids and each one exists in index.html', () => {
-  const elementsSrc = readSrc('src/renderer/js/elements.js');
+test('scan view: elements.js asks the document for the four scan ids and each one exists in index.html', async () => {
   const html = readSrc('src/renderer/index.html');
+  // behavioural: load the REAL elements.js against a document that records the id each element was asked for
+  const savedDoc = globalThis.document;
+  globalThis.document = { getElementById: (id) => ({ askedFor: id }) };
+  let real;
+  try { real = (await import(JS + 'elements.js?real-ids')).el; } finally { globalThis.document = savedDoc; }
   const want = {
     scanHeadline: 'scan-headline', scanCurrentPath: 'scan-current-path',
     scanCurrentSize: 'scan-current-size', scanProgressBar: 'scan-progress-bar',
   };
   for (const [key, id] of Object.entries(want)) {
-    const m = elementsSrc.match(new RegExp(`\\b${key}\\s*:\\s*\\$\\('([^']+)'\\)`));
-    assert.ok(m, `elements.js has ${key}`);
-    assert.equal(m[1], id, key);
+    assert.ok(real[key], `elements.js has ${key}`);
+    assert.equal(real[key].askedFor, id, key);
     assert.equal(html.split(`id="${id}"`).length - 1, 1, `index.html has exactly one id="${id}"`);
   }
   // the bar element carries the class the stylesheet rule targets
