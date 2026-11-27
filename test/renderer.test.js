@@ -1702,3 +1702,73 @@ test('progress: a reply with stale true or a string seq is not applied even when
   assert.equal(snapOk(poll, reply(1)), true);
   S.scanning = false;
 });
+
+// A scan id is an exact value: an object that merely stringifies to the id is another scan.
+const boxed = (id) => new String(id);
+
+test('scan: a scan call that rejects while S.scanId holds an object stringifying to its id is treated as superseded', async () => {
+  reset();
+  fakeDt({ scan: async (p, id) => { S.scanId = boxed(id); throw new Error('boom'); } });
+  await scan.triggerScan('/r');
+  assert.equal(statusLog.some((m) => m.startsWith('Error:')), false);
+  assert.equal(S.scanning, true);
+  assert.equal(typeof S.scanId, 'object');
+  S.scanning = false; S.scanId = null;
+});
+
+test('scan: a result that arrives while S.scanId holds an object stringifying to its id is released unread', async () => {
+  reset();
+  const flat = codec.flattenTree(sampleTree());
+  let mine = null;
+  const { log } = fakeDt({ scan: async (p, id) => { mine = id; S.scanId = boxed(id); return { ok: true, scanId: id, nodeCount: flat.nodes.length, chunkCount: 3 }; } });
+  await scan.triggerScan('/r');
+  assert.deepEqual(log.released, [mine]);
+  assert.deepEqual(log.chunks, []);
+  assert.equal(S.tree, null);
+  S.scanning = false; S.scanId = null;
+});
+
+test('scan: the chunk loop stops when S.scanId turns into an object stringifying to its id', async () => {
+  reset();
+  const flat = codec.flattenTree(sampleTree());
+  const pulled = [];
+  fakeDt({ scanChunk: async (sid, i) => { pulled.push(i); if (i === 0) S.scanId = boxed(sid); return { ok: true, ...codec.sliceChunk(flat, i, 1) }; } });
+  await scan.triggerScan('/r');
+  assert.deepEqual(pulled, [0]);
+  assert.equal(S.tree, null);
+  S.scanning = false; S.scanId = null;
+});
+
+test('cancel: while loading, a Cancel is ignored only for the loading scan id itself, not for an object stringifying to it', async () => {
+  reset();
+  const flat = codec.flattenTree(sampleTree());
+  let stoppingAfterCancel = null;
+  const cancelled = [];
+  fakeDt({
+    cancelScan: (id) => cancelled.push(id),
+    scanChunk: async (sid, i) => {
+      if (i === 0) { S.scanId = boxed(sid); scan.cancelScan(); stoppingAfterCancel = S.stopping; }
+      return { ok: true, ...codec.sliceChunk(flat, i, 1) };
+    },
+  });
+  await scan.triggerScan('/r');
+  assert.equal(stoppingAfterCancel, true);
+  assert.equal(cancelled.length, 1);
+  S.scanning = false; S.stopping = false; S.scanId = null;
+});
+
+test('cancel: the slow-stop notice is not shown when S.scanId is an object stringifying to the stopped scan id', async () => {
+  const { first, p, id } = await startPending();
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    scan.cancelScan();
+    S.scanId = boxed(id);
+    mock.timers.tick(3000);
+    assert.equal(el.scanNotice.textContent, '');
+  } finally {
+    mock.timers.reset();
+  }
+  first.resolve({ ok: false, cancelled: true });
+  await p;
+  S.scanning = false; S.stopping = false; S.scanId = null;
+});

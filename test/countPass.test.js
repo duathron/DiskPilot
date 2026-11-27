@@ -487,3 +487,24 @@ test('countItems: a falsy fs or now option falls back to the real fs and the rea
   assert.equal(countItems(dir, { fs: 0 }), 3);
   assert.equal(countItems(dir, { now: 0 }), 3);
 });
+
+// ---- fix round 5 pins ----
+
+test('startCount: a falsy worker message of any kind (0, empty string, false, NaN) is ignored, a message object is not', () => {
+  const { Fake, made } = makeFake();
+  const { u, cb } = collect();
+  startCount('/x', cb, { Worker: Fake });
+  for (const bad of [0, '', false, NaN]) ok(() => made[0].emit('message', bad));
+  assert.deepEqual(u, []);
+  made[0].emit('message', { items: 1 });
+  assert.deepEqual(u, [{ state: 'running', items: 1 }]);
+});
+
+test('startCount: a running update carries exactly state and items, whatever else the message holds', () => {
+  const { Fake, made } = makeFake();
+  const { u, cb } = collect();
+  startCount('/x', cb, { Worker: Fake });
+  made[0].emit('message', { items: 5, extra: 'x', state: 'bogus' });
+  assert.deepEqual(u, [{ state: 'running', items: 5 }]);
+  assert.deepEqual(Object.keys(u[0]).sort(), ['items', 'state']);
+});

@@ -30,6 +30,19 @@ const E = (n, date) => ({ size: n, items: n + 1, date: date === undefined ? 1000
 const fileIn = (dir) => path.join(dir, 'lastScans.json');
 const onDisk = (f) => JSON.parse(fs.readFileSync(f, 'utf8'));
 
+// Opening a FIFO for reading blocks the thread until a writer shows up, so a lost O_NONBLOCK can only be seen from
+// outside: the read runs in a child process with a hard time limit (a hang fails here by assertion).
+test('lastScans: a FIFO in place of the file is read as empty without blocking (child process, time limit)', { skip: process.platform === 'win32' }, () => {
+  const { spawnSync } = require('node:child_process');
+  const f = fileIn(mkTmp());
+  execFileSync('mkfifo', [f]);
+  const code = `const s = require(${JSON.stringify(require.resolve('../src/main/lastScans.js'))}).createLastScans(${JSON.stringify(f)}); process.stdout.write(JSON.stringify(s.get('/a')))`;
+  const r = spawnSync(process.execPath, ['-e', code], { encoding: 'utf8', timeout: 10000 });
+  assert.equal(r.error, undefined, 'the child finished in time (the open did not block)');
+  assert.equal(r.status, 0);
+  assert.equal(r.stdout, 'null');
+});
+
 test('lastScans: put then get returns the entry; unknown path is null', () => {
   const f = fileIn(mkTmp());
   const s = createLastScans(f);
@@ -244,13 +257,10 @@ test('lastScans: a __proto__ entry from disk round-trips as a plain key', () => 
   assert.equal(parsed.size, undefined);
 });
 
-test('lastScans: a FIFO, a directory, a symlinked file and a file over 4 MiB are treated as empty', () => {
+test('lastScans: a directory, a symlinked file and a file over 4 MiB are treated as empty', () => {
   const good = JSON.stringify({ [path.resolve('/a')]: E(1) });
   const cases = [];
   if (process.platform !== 'win32') {
-    const dFifo = mkTmp();
-    execFileSync('mkfifo', [fileIn(dFifo)]);
-    cases.push(fileIn(dFifo));
     const dLink = mkTmp();
     fs.writeFileSync(path.join(dLink, 'real.json'), good);
     fs.symlinkSync(path.join(dLink, 'real.json'), fileIn(dLink));

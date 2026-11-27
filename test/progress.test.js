@@ -278,3 +278,14 @@ test('progressView: a previous view of another mode is not held, the mode string
   // control: the same mode holds
   assert.equal(view({ items: 110, count: D(200), prev: { mode: 'exact', pct: 80, label: 'x' } }).pct, 80);
 });
+
+test('progressView: numbers in the label are formatted with the en-US locale, whatever the host locale is', () => {
+  const orig = Number.prototype.toLocaleString;
+  const seen = [];
+  Number.prototype.toLocaleString = function (...args) { seen.push(args); return orig.apply(this, args); };
+  let v;
+  try { v = view({ elapsedMs: 0, items: 1234567, bytes: 0 }); } finally { Number.prototype.toLocaleString = orig; }
+  assert.equal(v.label, '0 found · 1,234,567 files');
+  assert.ok(seen.length >= 1);
+  assert.deepEqual(seen, seen.map(() => ['en-US']));
+});
