@@ -539,3 +539,70 @@ test('lastScans: a falsy fs option falls back to the real fs', () => {
   assert.deepEqual(s.get('/a'), E(1));
   assert.ok(fs.existsSync(f));
 });
+
+// ---- fix round 5 pins ----
+
+// Loads a fresh copy of lastScans.js whose own `require('fs')` sees a constants table without the given names.
+function loadWithoutConstants(names) {
+  const Module = require('node:module');
+  const file = require.resolve('../src/main/lastScans.js');
+  const saved = require.cache[file];
+  delete require.cache[file];
+  const origLoad = Module._load;
+  Module._load = function (request, parent, ...rest) {
+    const real = origLoad.call(this, request, parent, ...rest);
+    if (request === 'fs' && parent && parent.filename === file) {
+      const constants = { ...real.constants };
+      for (const n of names) delete constants[n];
+      return { ...real, constants };
+    }
+    return real;
+  };
+  try { return require(file); } finally {
+    Module._load = origLoad;
+    if (saved) require.cache[file] = saved; else delete require.cache[file];
+  }
+}
+function recordingFs(flagsSeen) {
+  return { ...fs, openSync: (p, flags, ...rest) => { if (p === flagsSeen.file) flagsSeen.list.push(flags); return fs.openSync(p, flags, ...rest); } };
+}
+
+test('lastScans: where the platform has no O_NOFOLLOW and no O_NONBLOCK (Windows), the file is opened with O_RDONLY alone and read', () => {
+  const f = fileIn(mkTmp());
+  fs.writeFileSync(f, JSON.stringify({ [path.resolve('/a')]: E(1) }));
+  const mod = loadWithoutConstants(['O_NOFOLLOW', 'O_NONBLOCK']);
+  const seen = { file: f, list: [] };
+  const s = mod.createLastScans(f, { fs: recordingFs(seen) });
+  assert.deepEqual(ok(() => s.get('/a')), E(1));
+  assert.deepEqual(seen.list, [fs.constants.O_RDONLY]);
+});
+
+test('lastScans: where the platform defines both flags (POSIX), the read opens with O_RDONLY | O_NOFOLLOW | O_NONBLOCK (passes vacuously on a host without them)', () => {
+  const f = fileIn(mkTmp());
+  fs.writeFileSync(f, JSON.stringify({ [path.resolve('/a')]: E(1) }));
+  const seen = { file: f, list: [] };
+  const s = createLastScans(f, { fs: recordingFs(seen) });
+  assert.deepEqual(s.get('/a'), E(1));
+  assert.deepEqual(seen.list, [fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0)]);
+});
+
+test('lastScans: put stores exactly size, items and date, whatever else the entry carries', () => {
+  const f = fileIn(mkTmp());
+  const s = createLastScans(f);
+  assert.equal(s.put('/p', { size: 1, items: 2, date: 3, path: 'x', name: 'y' }), true);
+  assert.deepEqual(onDisk(f)[path.resolve('/p')], { size: 1, items: 2, date: 3 });
+  assert.deepEqual(s.get('/p'), { size: 1, items: 2, date: 3 });
+});
+
+test('lastScans: records loaded from disk keep only size, items and date, so every record on disk has exactly those keys after a put', () => {
+  const f = fileIn(mkTmp());
+  fs.writeFileSync(f, JSON.stringify({
+    [path.resolve('/old')]: { size: 5, items: 6, date: 7, extra: 'junk', nested: { a: 1 } },
+  }));
+  const s = createLastScans(f);
+  assert.equal(s.put('/new', E(1)), true);
+  const disk = onDisk(f);
+  assert.deepEqual(Object.keys(disk).sort(), [path.resolve('/new'), path.resolve('/old')].sort());
+  for (const k of Object.keys(disk)) assert.deepEqual(Object.keys(disk[k]).sort(), ['date', 'items', 'size'], k);
+  assert.deepEqual(disk[path.resolve('/old')], { size: 5, items: 6, date: 7 });
+});

@@ -15,7 +15,7 @@ require('./registerEsmHooks.js');
 
 const codec = require(path.join(ROOT, 'src/main/treeTransfer.js'));
 
-let scan, snaps, S, el, statusLog;
+let scan, snaps, S, el, statusLog, statusCalls;
 const store = new Map();
 globalThis.sessionStorage = { setItem: (k, v) => store.set(k, v), getItem: (k) => store.get(k) };
 globalThis.alerts = [];
@@ -31,6 +31,7 @@ test.before(async () => {
   S = (await import(STUBS + 'state.js')).S;
   el = (await import(STUBS + 'elements.js')).el;
   statusLog = (await import(STUBS + 'statusBar.js')).statusLog;
+  statusCalls = (await import(STUBS + 'statusBar.js')).statusCalls;
 });
 
 const file = (name, size) => ({ name, path: `/r/${name}`, isDir: false, size, allocated: size, files: 1, folders: 0, mtime: 1, ext: '', error: false, children: null });
@@ -1630,5 +1631,74 @@ test('progress: a reply flagged stale ends the loop even when its done flag is f
   fakeDt({ scanSnapshot: async () => { calls++; return { seq: 1, done: false, stale: true }; } });
   await boundedLoop(poll, { sleep: async () => {} });
   assert.equal(calls, 1);
+  S.scanning = false;
+});
+
+// ---- fix round 5 pins ----
+
+test('scan: triggerScan starts the clock at the call (stale start value replaced) and a poll at 4999 ms still shows activity', async () => {
+  reset();
+  S.scanStart = 12345; // stale value from an earlier scan
+  const T0 = 1_700_000_000_000;
+  let now = T0;
+  const gate = deferred();
+  const dateMock = mock.method(Date, 'now', () => now);
+  try {
+    fakeDt({
+      scan: () => gate.promise,
+      scanSnapshot: async (id, seq) => {
+        now = T0 + 4999;
+        return reply(seq, { items: 250, count: { state: 'running', items: 0 }, estimate: { kind: 'last', items: 1000, date: 1 } });
+      },
+    });
+    fakeBar();
+    const p = scan.triggerScan('/r');
+    assert.equal(S.scanStart, T0);
+    await tick(450);
+    assert.equal(el.scanCurrentSize.textContent, '20 found · 250 files');
+    gate.resolve({ ok: false, cancelled: true });
+    await p;
+  } finally {
+    dateMock.mock.restore();
+    S.scanning = false;
+  }
+});
+
+test('progress: a percentage of exactly 0 is a width of 0% and not indeterminate', () => {
+  reset(); fakeDt();
+  const toggles = fakeBar();
+  scanningNow();
+  const poll = scan.createPoll('P');
+  assert.equal(snapOk(poll, reply(1, { items: 0, count: { state: 'done', items: 5 } })), true);
+  assert.equal(el.scanProgressBar.style.width, '0%');
+  assert.deepEqual(toggles.at(-1), ['indeterminate', false]);
+  // control: no percentage at all is the empty width and indeterminate
+  assert.equal(snapOk(poll, reply(2, { items: 0, count: { state: 'running', items: 0 } })), true);
+  assert.equal(el.scanProgressBar.style.width, '');
+  assert.deepEqual(toggles.at(-1), ['indeterminate', true]);
+});
+
+test('progress: applySnapshot passes the reply path as the second status bar argument', () => {
+  reset(); fakeDt(); fakeBar();
+  scanningNow();
+  statusCalls.length = 0;
+  const poll = scan.createPoll('P');
+  assert.equal(snapOk(poll, reply(1, { currentPath: '/r/deep/x' })), true);
+  assert.deepEqual(statusCalls, [['Scanning… 20 found · 10 files', '/r/deep/x']]);
+});
+
+test('progress: a reply with stale true or a string seq is not applied even when its other flag is false', () => {
+  reset(); fakeDt(); fakeBar();
+  scanningNow();
+  el.scanCurrentSize.textContent = 'keep'; el.scanCurrentPath.textContent = '/keep';
+  const poll = scan.createPoll('P');
+  for (const r of [{ seq: 1, done: false, stale: true }, { seq: '1', done: false, stale: false }, { seq: '1', stale: false }, { seq: 1, done: true, stale: false }]) {
+    assert.equal(snapOk(poll, reply(1, r)), false, JSON.stringify(r));
+  }
+  assert.equal(el.scanCurrentSize.textContent, 'keep');
+  assert.equal(el.scanCurrentPath.textContent, '/keep');
+  assert.equal(poll.lastSeq, 0);
+  // control: the same base reply without the flags is applied
+  assert.equal(snapOk(poll, reply(1)), true);
   S.scanning = false;
 });

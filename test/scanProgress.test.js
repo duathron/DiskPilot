@@ -779,3 +779,100 @@ test('cancel: a string form of a running numeric scan id does not cancel it, the
   assert.equal(h.existingState(S).scan.ctrl.cancelled, true);
   await p;
 });
+
+// ---- fix round 5 pins ----
+
+test('chunk and release: a numeric transfer id is compared strictly (string form refused, numeric form served)', async () => {
+  installCountSpy();
+  const S = freshSender();
+  const res = await call('fs:scan', S, smallTree('r5a4'), 4242);
+  assert.equal(res.ok, true);
+  assert.equal(res.scanId, 4242, 'the transfer runs under the numeric id');
+  assert.equal((await call('fs:scanChunk', S, '4242', 0)).ok, false);
+  await call('fs:releaseScan', S, '4242'); // the string form must not free it
+  assert.equal((await call('fs:scanChunk', S, 4242, 0)).ok, true);
+  await call('fs:releaseScan', S, 4242);
+  assert.equal((await call('fs:scanChunk', S, 4242, 0)).ok, false);
+});
+
+test('scan: an empty or zero scan id is replaced by a generated non-empty string id', async () => {
+  installCountSpy();
+  const S = freshSender();
+  const seen = [];
+  for (const bad of ['', 0, null, undefined]) {
+    const res = await call('fs:scan', S, smallTree('r5a9'), bad);
+    assert.equal(res.ok, true, String(bad));
+    assert.equal(typeof res.scanId, 'string', String(bad));
+    assert.match(res.scanId, /^\d+$/, String(bad));
+    assert.equal(h.existingState(S).endedScanId, res.scanId);
+    assert.equal(h.existingState(S).transfer.id, res.scanId);
+    seen.push(res.scanId);
+    await call('fs:releaseScan', S, res.scanId);
+  }
+  assert.equal(seen.length, 4);
+});
+
+test('snapshot: the empty id is stale on a window state that has not ended a scan yet', async () => {
+  installCountSpy();
+  const S = freshSender();
+  const p = call('fs:scan', S, bigTree('r5end'), 'r5-end');
+  assert.equal(h.existingState(S).endedScanId, null, 'control: nothing ended yet');
+  assert.deepEqual(await snap(S, '', 1), { seq: 1, stale: true });
+  assert.deepEqual(await snap(S, 'r5-end', 2).then((r) => r.done), false);
+  await p;
+});
+
+test('store: a complete scan of an empty folder stores size 0, one item and a date', async () => {
+  installCountSpy();
+  const S = freshSender();
+  const dir = h.mkTmp('r5empty');
+  const res = await call('fs:scan', S, dir, 'r5-empty');
+  assert.equal(res.ok, true);
+  assert.equal(res.nodeCount, 1);
+  const e = stored(dir);
+  assert.ok(e, 'a record was stored');
+  assert.deepEqual(Object.keys(e).sort(), ['date', 'items', 'size']);
+  assert.equal(e.size, 0);
+  assert.equal(e.items, 1);
+  assert.ok(Math.abs(e.date - Date.now()) < 5000);
+  await call('fs:releaseScan', S, 'r5-empty');
+});
+
+test('snapshot: while a newer scan runs, the id of the scan that ended before it replies done and an older id stale', async () => {
+  installCountSpy();
+  const S = freshSender();
+  const dir = bigTree('r5two');
+  await call('fs:scan', S, dir, 'r5-old');
+  const p = call('fs:scan', S, dir, 'r5-new');
+  assert.deepEqual(await snap(S, 'r5-old', 1), { seq: 1, done: true });
+  assert.deepEqual(await snap(S, 'r5-never', 2), { seq: 2, stale: true });
+  assert.equal((await snap(S, 'r5-new', 3)).done, false);
+  await p;
+});
+
+test('snapshot: after a user cancel and before the scan unwinds the snapshot still shows the counters; once it ended it is done', async () => {
+  installCountSpy();
+  const S = freshSender();
+  const p = call('fs:scan', S, bigTree('r5cancel'), 'r5-cancel');
+  await call('fs:cancelScan', S, 'r5-cancel');
+  assert.equal(h.existingState(S).scan.ctrl.cancelled, true, 'control: the cancel is in');
+  const during = await snap(S, 'r5-cancel', 1);
+  assert.deepEqual(Object.keys(during).sort(), ['bytes', 'count', 'currentPath', 'done', 'estimate', 'items', 'seq']);
+  assert.equal(during.done, false);
+  assert.equal(during.stale, undefined);
+  const res = await p;
+  assert.equal(res.ok, true);
+  assert.deepEqual(await snap(S, 'r5-cancel', 2), { seq: 2, done: true });
+  await call('fs:releaseScan', S, 'r5-cancel');
+});
+
+test('snapshot: a finite non-integer seq is echoed as it is, an infinite one becomes 0', async () => {
+  installCountSpy();
+  const S = freshSender();
+  const p = call('fs:scan', S, bigTree('r5seq'), 'r5-seq');
+  assert.equal((await snap(S, 'r5-seq', 1.5)).seq, 1.5);
+  assert.equal((await snap(S, 'r5-seq', -2.25)).seq, -2.25);
+  assert.equal((await snap(S, 'r5-seq', Infinity)).seq, 0);
+  assert.equal((await snap(S, 'r5-seq', 7)).seq, 7);
+  await p;
+});
