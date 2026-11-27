@@ -1586,3 +1586,49 @@ test('progress: every snapshot request carries the poll\'s own scanId and a risi
   assert.deepEqual(asked, [['the-id', 1], ['the-id', 2], ['the-id', 3]]);
   S.scanning = false;
 });
+
+// ---- fix round 4 pins ----
+
+test('progress: applySnapshot sets the bar width to the unrounded percentage', () => {
+  reset(); fakeDt(); fakeBar();
+  scanningNow();
+  const poll = scan.createPoll('P');
+  assert.equal(scan.applySnapshot(poll, reply(1, { items: 1, count: { state: 'done', items: 3 } })), true);
+  assert.equal(el.scanProgressBar.style.width, '33.333333333333336%');
+  // control: a whole percentage keeps its plain form
+  const poll2 = scan.createPoll('P');
+  scan.applySnapshot(poll2, reply(1, { items: 50, count: { state: 'done', items: 200 } }));
+  assert.equal(el.scanProgressBar.style.width, '25%');
+});
+
+test('progress: a new poll has exactly the documented initial state', () => {
+  const poll = scan.createPoll('P9');
+  assert.deepEqual({ ...poll, stop: typeof poll.stop },
+    { scanId: 'P9', lastSeq: 0, prev: null, stopped: false, timer: null, wake: null, stop: 'function' });
+});
+
+test('progress: a scan id is compared strictly, a numeric S.scanId is not the poll\'s string id (apply and loop)', async () => {
+  reset(); fakeDt(); fakeBar();
+  S.scanning = true; S.scanId = 7; S.scanStart = Date.now(); S.stopping = false;
+  const poll = scan.createPoll('7');
+  assert.equal(scan.applySnapshot(poll, reply(1)), false);
+  assert.equal(poll.lastSeq, 0);
+  let sleeps = 0;
+  await boundedLoop(poll, { sleep: async () => { sleeps++; } });
+  assert.equal(sleeps, 0);
+  // control: the same id as a string is live
+  S.scanId = '7';
+  assert.equal(scan.applySnapshot(poll, reply(1)), true);
+  S.scanning = false;
+});
+
+test('progress: a reply flagged stale ends the loop even when its done flag is false', async () => {
+  reset();
+  scanningNow('Z');
+  const poll = scan.createPoll('Z');
+  let calls = 0;
+  fakeDt({ scanSnapshot: async () => { calls++; return { seq: 1, done: false, stale: true }; } });
+  await boundedLoop(poll, { sleep: async () => {} });
+  assert.equal(calls, 1);
+  S.scanning = false;
+});

@@ -240,3 +240,41 @@ test('progressView: called with no argument it returns the activity view instead
   assert.doesNotThrow(() => { r = progressView(); });
   assert.deepEqual(r, { mode: 'activity', pct: null, label: '0 found · 0 files' });
 });
+
+// ---- fix round 4 pins ----
+
+test('progressView: a volume estimate of exactly one byte is a usable reference', () => {
+  const one = { kind: 'volume', bytes: 1 };
+  const a = view({ bytes: 1, estimate: one });
+  assert.deepEqual(a, { mode: 'estimate', pct: 99, label: '~ 99 % of used disk space' });
+  assert.equal(view({ bytes: 2, estimate: one }).mode, 'about');
+  // control: zero bytes is still not a reference
+  assert.equal(view({ bytes: 1, estimate: { kind: 'volume', bytes: 0 } }).mode, 'activity');
+});
+
+test('progressView: a done count of exactly one item gives the exact mode', () => {
+  assert.deepEqual(view({ items: 1, count: D(1) }), { mode: 'exact', pct: 99, label: '99 % · 1 of 1 items' });
+  assert.deepEqual(view({ items: 0, count: D(1) }), { mode: 'exact', pct: 0, label: '0 % · 0 of 1 items' });
+  assert.equal(view({ items: 2, count: D(1) }).mode, 'about');
+  // control: zero counted items is still not exact
+  assert.equal(view({ items: 1, count: D(0) }).mode, 'activity');
+});
+
+test('progressView: the state, kind and mode strings are compared strictly (a one-element array is not the string)', () => {
+  assert.equal(view({ items: 5, count: { state: ['done'], items: 10 } }).mode, 'activity');
+  assert.equal(view({ items: 5, count: { state: ['running'], items: 0 }, estimate: L }).mode, 'activity');
+  assert.equal(view({ items: 5, count: { state: ['failed'], items: 0 }, estimate: L }).mode, 'activity');
+  assert.equal(view({ items: 5, estimate: { ...L, kind: ['last'] } }).mode, 'activity');
+  assert.equal(view({ bytes: 5, estimate: { ...V, kind: ['volume'] } }).mode, 'activity');
+  // control: the plain strings work
+  assert.equal(view({ items: 5, count: D(10) }).mode, 'exact');
+  assert.equal(view({ items: 5, count: { state: 'failed', items: 0 }, estimate: L }).mode, 'estimate');
+  assert.equal(view({ items: 5, count: C, estimate: L }).mode, 'estimate');
+  assert.equal(view({ bytes: 5, estimate: V }).mode, 'estimate');
+});
+
+test('progressView: a previous view of another mode is not held, the mode string is compared strictly', () => {
+  assert.equal(view({ items: 110, count: D(200), prev: { mode: ['exact'], pct: 80, label: 'x' } }).pct, 55);
+  // control: the same mode holds
+  assert.equal(view({ items: 110, count: D(200), prev: { mode: 'exact', pct: 80, label: 'x' } }).pct, 80);
+});

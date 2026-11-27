@@ -487,3 +487,55 @@ test('lastScans: a put creates a missing store directory (first run, before user
   assert.equal(s.put('/a', E(1)), true);
   assert.deepEqual(createLastScans(f).get('/a'), E(1));
 });
+
+// ---- fix round 4 pins ----
+
+test('lastScans: max 0 is a store that keeps nothing (put succeeds, nothing is retrievable or on disk)', () => {
+  const f = fileIn(mkTmp());
+  const s = createLastScans(f, { max: 0 });
+  assert.equal(s.put('/a', { size: 1, items: 1, date: 5 }), true);
+  assert.equal(s.get('/a'), null);
+  assert.deepEqual(onDisk(f), {});
+  // control: the default bound (no max) does keep an entry
+  const g = fileIn(mkTmp());
+  const d = createLastScans(g, {});
+  d.put('/a', { size: 1, items: 1, date: 5 });
+  assert.deepEqual(d.get('/a'), { size: 1, items: 1, date: 5 });
+});
+
+test('lastScans: an entry with items -1 is dropped when the file is read, items 0 is kept', () => {
+  const f = fileIn(mkTmp());
+  fs.writeFileSync(f, JSON.stringify({ [path.resolve('/neg')]: { size: 1, items: -1, date: 5 }, [path.resolve('/zero')]: { size: 1, items: 0, date: 5 } }));
+  const s = createLastScans(f);
+  assert.equal(s.get('/neg'), null);
+  assert.deepEqual(s.get('/zero'), { size: 1, items: 0, date: 5 });
+});
+
+test('lastScans: a descriptor of undefined from open is still closed, it is not the "no descriptor" null', () => {
+  const closed = [];
+  const stub = {
+    openSync() { return undefined; },
+    fstatSync() { return { isFile: () => false, size: 0 }; },
+    readFileSync() { return '{}'; },
+    closeSync(fd) { closed.push(fd); },
+  };
+  assert.equal(createLastScans('/nowhere/lastScans.json', { fs: stub }).get('/a'), null);
+  assert.deepEqual(closed, [undefined]);
+});
+
+test('lastScans: a write count that is the right number as a string is not the right count', () => {
+  const dir = mkTmp();
+  const f = fileIn(dir);
+  const odd = { ...fs, writeSync(fd, data) { const b = Buffer.from(data); fs.writeSync(fd, b); return String(b.length); } };
+  assert.equal(createLastScans(f, { fs: odd }).put('/a', E(1)), false);
+  assert.equal(fs.existsSync(f), false);
+  assert.deepEqual(fs.readdirSync(dir).filter((n) => n.includes('.tmp-')), []);
+});
+
+test('lastScans: a falsy fs option falls back to the real fs', () => {
+  const f = fileIn(mkTmp());
+  const s = createLastScans(f, { fs: 0 });
+  assert.equal(s.put('/a', E(1)), true);
+  assert.deepEqual(s.get('/a'), E(1));
+  assert.ok(fs.existsSync(f));
+});

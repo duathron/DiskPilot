@@ -144,3 +144,45 @@ test('estimate: a non-finite used size gives null, not a volume estimate', async
   }
   assert.deepEqual(await resolveEstimate('/', store(), { statfs: async () => ({ blocks: 100, bfree: 40, bsize: 4096 }), lstat }), { kind: 'volume', bytes: 60 * 4096 });
 });
+
+// ---- fix round 4 pins ----
+
+test('estimate: with no deps the default statfs bytes match the real used bytes of the same root within 1 %', { skip: process.platform === 'win32' }, async () => {
+  const fs = require('node:fs');
+  const r = await resolveEstimate('/', { get: () => undefined });
+  assert.equal(r && r.kind, 'volume');
+  const s = await fs.promises.statfs('/');
+  const used = (s.blocks - s.bfree) * s.bsize;
+  assert.ok(used > 0);
+  assert.ok(Math.abs(r.bytes - used) <= used * 0.01, `${r.bytes} vs ${used}`);
+});
+
+test('estimate: a store entry of exactly one item is a last-scan reference', async () => {
+  const deps = { statfs: async () => STAT, lstat: async () => ({ dev: 1 }) };
+  assert.deepEqual(await resolveEstimate('/some/dir', store({ '/some/dir': { size: 9, items: 1, date: 3 } }), deps),
+    { kind: 'last', items: 1, bytes: 9, date: 3 });
+});
+
+test('estimate: exactly one used byte is a volume estimate, zero is not', async () => {
+  const lstat = async () => ({ dev: 1 });
+  assert.deepEqual(await resolveEstimate('/', store(), { statfs: async () => ({ blocks: 1, bfree: 0, bsize: 1 }), lstat }),
+    { kind: 'volume', bytes: 1 });
+  assert.equal(await resolveEstimate('/', store(), { statfs: async () => ({ blocks: 1, bfree: 1, bsize: 1 }), lstat }), null);
+});
+
+test('estimate: dev numbers are compared strictly, a string dev equal to the number is a different device', async () => {
+  const deps = { statfs: async () => STAT, lstat: async (p) => ({ dev: p === '/Volumes/X' ? '1' : 1 }) };
+  assert.deepEqual(await resolveEstimate('/Volumes/X', store(), deps), { kind: 'volume', bytes: 60 * 4096 });
+  // control: the same number on both sides is the same device
+  const same = { statfs: async () => STAT, lstat: async () => ({ dev: 1 }) };
+  assert.equal(await resolveEstimate('/Volumes/X', store(), same), null);
+});
+
+test('estimate: falsy statfs or lstat deps fall back to the real ones (vacuous without a mount point)', { skip: process.platform === 'win32' }, async (t) => {
+  const r = await resolveEstimate('/', { get: () => undefined }, { statfs: 0 });
+  assert.equal(r && r.kind, 'volume');
+  const found = await findMountPoint();
+  if (!found) return t.skip('skipped: no mount point');
+  const m = await resolveEstimate(found, { get: () => undefined }, { lstat: 0 });
+  assert.equal(m && m.kind, 'volume', found);
+});

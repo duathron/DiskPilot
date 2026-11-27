@@ -698,3 +698,84 @@ test('snapshot: a numeric scanId that equals the running scan\'s numeric id is s
   await p;
   assert.deepEqual(await snap(S, 4242, 5), { seq: 5, stale: true });
 });
+
+// ---- fix round 4 pins ----
+
+test('store: the stored size is the root size, not the allocated size, when the tree holds a symlink', async () => {
+  installCountSpy();
+  const S = freshSender();
+  const dir = h.mkTmp('q1');
+  fs.writeFileSync(path.join(dir, 'f.txt'), 'abc');
+  fs.symlinkSync('/nonexistent/target/of/some/length', path.join(dir, 'lnk'));
+  const res = await call('fs:scan', S, dir, 'q1');
+  assert.equal(res.ok, true);
+  const tree = rebuildTree(await pullAll(h, S, res));
+  assert.notEqual(tree.size, tree.allocated, 'control: a symlink makes size differ from allocated');
+  assert.equal(stored(dir).size, tree.size);
+  assert.notEqual(stored(dir).size, tree.allocated);
+  await call('fs:releaseScan', S, 'q1');
+});
+
+test('scan: a scan superseded and then failing leaves the superseding scan snapshot-able and cancellable as partial', async () => {
+  installCountSpy();
+  const S = freshSender();
+  const dir = bigTree('q2');
+  const pA = call('fs:scan', S, dir, 'q2-A');
+  const ctrl = h.existingState(S).scan.ctrl;
+  let pB = null;
+  h.cutAtVisit(ctrl, 5, () => { pB = call('fs:scan', S, dir, 'q2-B'); throw new Error('boom in A'); });
+  const rA = await pA;
+  assert.deepEqual(rA, { ok: false, error: 'boom in A' });
+  assert.ok(pB, 'B was started');
+  const slot = h.existingState(S).scan;
+  assert.ok(slot, "A's catch must not clear B's slot");
+  assert.equal(slot.id, 'q2-B');
+  const sn = await snap(S, 'q2-B', 1);
+  assert.equal(sn.done, false);
+  assert.equal(sn.stale, undefined);
+  await call('fs:cancelScan', S, 'q2-B');
+  const rB = await pB;
+  assert.equal(rB.ok, true);
+  assert.equal(rB.partial, true);
+  await call('fs:releaseScan', S, 'q2-B');
+});
+
+test('snapshot: after a numeric-id scan ended, neither its numeric nor its string form replies done', async () => {
+  installCountSpy();
+  const S = freshSender();
+  await call('fs:scan', S, smallTree('q5'), 4242);
+  assert.equal(h.existingState(S).endedScanId, 4242, 'the ended id is the numeric one');
+  assert.deepEqual(await snap(S, '4242', 6), { seq: 6, stale: true });
+  assert.deepEqual(await snap(S, 4242, 7), { seq: 7, stale: true });
+  // control: a string-id scan that ended does reply done
+  await call('fs:scan', S, smallTree('q5b'), 'q5-str');
+  assert.deepEqual(await snap(S, 'q5-str', 8), { seq: 8, done: true });
+});
+
+test('snapshot: items and bytes are the scan\'s own two counters, taken mid-scan when they differ', async () => {
+  installCountSpy();
+  const S = freshSender();
+  const dir = h.mkTmp('r4cnt');
+  for (let i = 0; i < 8; i++) fs.writeFileSync(path.join(dir, 'f' + i), 'x'.repeat(20000));
+  const p = call('fs:scan', S, dir, 'r4-cnt');
+  const ctrl = h.existingState(S).scan.ctrl;
+  let reply = null;
+  let seen = null;
+  h.cutAtVisit(ctrl, 5, () => { reply = snapSync(S, 'r4-cnt', 1); seen = { items: ctrl.items, bytes: ctrl.bytes, yc: ctrl.yieldCounter }; });
+  await p;
+  assert.equal(seen.items, 5);
+  assert.ok(seen.bytes > 100 && seen.bytes !== seen.items, 'control: the two counters differ');
+  assert.equal(reply.items, seen.items);
+  assert.equal(reply.bytes, seen.bytes);
+});
+
+test('cancel: a string form of a running numeric scan id does not cancel it, the numeric id does', async () => {
+  installCountSpy();
+  const S = freshSender();
+  const p = call('fs:scan', S, bigTree('r4cx'), 4242);
+  await call('fs:cancelScan', S, '4242');
+  assert.equal(h.existingState(S).scan.ctrl.cancelled, false);
+  await call('fs:cancelScan', S, 4242);
+  assert.equal(h.existingState(S).scan.ctrl.cancelled, true);
+  await p;
+});

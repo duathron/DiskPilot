@@ -466,3 +466,24 @@ test('count: without a now option the real clock (Date.now) drives the progress 
   assert.equal(seen.length, 4);
   assert.equal(seen[seen.length - 1], total);
 });
+
+// ---- fix round 4 pins ----
+
+test('startCount: falsy Worker and workerFile options fall back to the real worker and the real worker file', async () => {
+  const dir = mkTmp('r4cp');
+  fs.mkdirSync(path.join(dir, 'a'));
+  fs.writeFileSync(path.join(dir, 'a', 'f'), 'x');
+  const final = await new Promise((resolve) => {
+    const h = startCount(dir, (u) => { if (u.state !== 'running') { h.stop(); resolve(u); } }, { Worker: 0, workerFile: '' });
+    assert.equal(typeof h.stop, 'function');
+  });
+  assert.deepEqual(final, { state: 'done', items: 3 });
+});
+
+test('countItems: a falsy fs or now option falls back to the real fs and the real clock', () => {
+  const dir = mkTmp('r4cw');
+  fs.mkdirSync(path.join(dir, 'a'));
+  fs.writeFileSync(path.join(dir, 'a', 'f'), 'x');
+  assert.equal(countItems(dir, { fs: 0 }), 3);
+  assert.equal(countItems(dir, { now: 0 }), 3);
+});
