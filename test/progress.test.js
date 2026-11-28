@@ -279,6 +279,20 @@ test('progressView: a previous view of another mode is not held, the mode string
   assert.equal(view({ items: 110, count: D(200), prev: { mode: 'exact', pct: 80, label: 'x' } }).pct, 80);
 });
 
+test('progressView: a fractional previous pct is held, a non-number previous pct is ignored', () => {
+  assert.equal(view({ items: 110, count: D(200), prev: { mode: 'exact', pct: 80.5, label: 'x' } }).pct, 80.5);
+  assert.equal(view({ items: 110, count: D(200), prev: { mode: 'exact', pct: '80', label: 'x' } }).pct, 55);
+});
+
+test('progressView: the bytes in the label go through fmt', () => {
+  globalThis.__fmt = (n) => `F(${n})`;
+  try {
+    assert.equal(view({ elapsedMs: 0, items: 5, bytes: 1536000 }).label, 'F(1536000) found · 5 files');
+  } finally {
+    globalThis.__fmt = undefined;
+  }
+});
+
 test('progressView: numbers in the label are formatted with the en-US locale, whatever the host locale is', () => {
   const orig = Number.prototype.toLocaleString;
   const seen = [];

@@ -27,3 +27,26 @@ test('progress: the poll loop sleeps before every request (bounded, fails by ass
   assert.equal(sleeps, 5);
   S.scanning = false;
 });
+
+test('progress: the poll loop waits for the sleep to resolve before it requests a snapshot', async () => {
+  const scan = await import(JS + 'scan.js');
+  const S = (await import(STUBS + 'state.js')).S;
+  S.scanning = true; S.scanId = 'Q'; S.scanStart = Date.now(); S.stopping = false;
+  let sleeps = 0;
+  let calls = 0;
+  let resolveSleep = null;
+  const poll = scan.createPoll('Q');
+  const sleep = () => {
+    sleeps++;
+    if (sleeps > 8) poll.stop();
+    return new Promise((r) => { resolveSleep = r; });
+  };
+  globalThis.window = { dt: { scanSnapshot: async (id, seq) => { calls++; if (calls > 8) poll.stop(); return { seq, done: true }; } } };
+  const loop = scan.pollLoop(poll, { sleep });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(calls, 0); // no snapshot request while the sleep is still pending
+  resolveSleep();
+  await loop;
+  assert.equal(calls, 1);
+  S.scanning = false;
+});
