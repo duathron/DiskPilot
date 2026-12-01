@@ -135,4 +135,15 @@ function pickChildren(slots, K = 2000, maxBytes = SNAPSHOT_MAX_BYTES - 16384 - 2
   return out;
 }
 
-module.exports = { createLiveState, onDirRead, bumpSlot, enterSlot, finishSlot, pickChildren, SNAPSHOT_MAX_BYTES };
+// The running snapshot reply: base plus the live root and the capped children list. The whole serialized
+// reply stays at most cap bytes (liveRoot up to 32767 characters, currentPath up to 1024 are accounted for);
+// 256 bytes stay free for the trailing 'more' entry. No room means an empty list.
+function withLive(base, live, cap = SNAPSHOT_MAX_BYTES) {
+  const liveRoot = live && typeof live.liveRoot === 'string' ? live.liveRoot : null;
+  if (!live || !live.slots) return { ...base, liveRoot, children: [] };
+  const budget = cap - Buffer.byteLength(JSON.stringify({ ...base, liveRoot, children: [] })) - 256;
+  if (budget <= 0) return { ...base, liveRoot, children: [] };
+  return { ...base, liveRoot, children: pickChildren(live.slots, 2000, budget) };
+}
+
+module.exports = { createLiveState, onDirRead, bumpSlot, enterSlot, finishSlot, pickChildren, withLive, SNAPSHOT_MAX_BYTES };

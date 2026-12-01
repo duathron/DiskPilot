@@ -9,7 +9,8 @@ const { buildFixtureTree, cleanupFixtureTree } = require('./fixtures/buildTree')
 const h = makeHarness();
 const { scanNode, cancelScanCtrl } = h.scanner;
 const { createCtrl } = require('../src/main/scanCtrl');
-const { createLiveState } = require('../src/main/liveSlots');
+const { createLiveState, onDirRead, withLive, SNAPSHOT_MAX_BYTES } = require('../src/main/liveSlots');
+const countPass = require('../src/main/countPass');
 const { flattenTree } = require('../src/main/treeTransfer');
 
 const sender = h.makeSender();
@@ -152,4 +153,129 @@ test('scanNode without ctrl.live behaves as before', async () => {
   const ctrl = createCtrl();
   delete ctrl.live;
   await assert.doesNotReject(scan(dir, ctrl));
+});
+
+// ---- Task 6: snapshot payload ----
+const D = (name, dir) => ({ name, isDirectory: () => dir });
+const bytesOf = (v) => Buffer.byteLength(JSON.stringify(v));
+const realStartCount = countPass.startCount;
+test.afterEach(() => { countPass.startCount = realStartCount; });
+const stubCount = () => { countPass.startCount = () => ({ stop() {} }); };
+
+test('withLive: no state or no slots gives an empty list, a decided single-child root names its path', () => {
+  assert.deepEqual(withLive({ seq: 1 }, undefined), { seq: 1, liveRoot: null, children: [] });
+  const live = createLiveState();
+  onDirRead(live, '/r', [D('only', true)]);
+  assert.deepEqual(withLive({ seq: 1 }, live), { seq: 1, liveRoot: path.join('/r', 'only'), children: [] });
+  assert.deepEqual(withLive({ seq: 1 }, createLiveState()), { seq: 1, liveRoot: null, children: [] });
+  assert.deepEqual(withLive({ seq: 1 }, { slots: null }), { seq: 1, liveRoot: null, children: [] });
+});
+
+test('withLive: a long liveRoot and currentPath shrink the children so the whole reply stays under the cap', () => {
+  const base = { seq: 1, items: 1, bytes: 1, currentPath: 'p'.repeat(1024), count: { state: 'running', items: 0 }, estimate: null, done: false };
+  const slots = () => Array.from({ length: 3000 }, (_, i) => ({ name: 'n' + i + 'x'.repeat(200), bytes: i + 1, state: 'done' }));
+  const big = { liveRoot: '/' + 'r'.repeat(32766), slots: slots(), decided: true };
+  assert.equal(big.liveRoot.length, 32767);
+  const rb = withLive(base, big);
+  assert.ok(bytesOf(rb) <= SNAPSHOT_MAX_BYTES, `${bytesOf(rb)} bytes`);
+  const keptBig = rb.children.length - 1;
+  assert.equal(rb.children.at(-1).state, 'more');
+  assert.ok(keptBig > 0);
+  assert.equal(keptBig + rb.children.at(-1).count, 3000);
+  const small = { liveRoot: '/r', slots: slots(), decided: true };
+  const rs = withLive({ ...base, currentPath: '' }, small);
+  assert.ok(bytesOf(rs) <= SNAPSHOT_MAX_BYTES);
+  assert.ok(rs.children.length - 1 > keptBig, `${rs.children.length - 1} vs ${keptBig}`);
+});
+
+test('withLive: when the computed child budget is 0 or less the children list is empty', () => {
+  const base = { seq: 1, items: 1, bytes: 1, currentPath: 'p'.repeat(1024), count: { state: 'running', items: 0 }, estimate: null, done: false };
+  const live = { liveRoot: '/r', slots: Array.from({ length: 3000 }, (_, i) => ({ name: 'n' + i, bytes: i + 1, state: 'done' })), decided: true };
+  const full = withLive(base, live);
+  assert.ok(full.children.length > 0, 'control: with the full cap there are children');
+  assert.deepEqual(withLive(base, live, 300).children, []);
+  assert.deepEqual(withLive(base, live, 300), { ...base, liveRoot: '/r', children: [] });
+});
+
+test('withLive: with short names and room left K limits the list to 2000 plus one "more" entry', () => {
+  const live = { liveRoot: '/r', slots: Array.from({ length: 2500 }, (_, i) => ({ name: 'n' + i, bytes: i + 1, state: 'done' })), decided: true };
+  const out = withLive({ seq: 1 }, live);
+  assert.equal(out.children.length, 2001);
+  assert.equal(out.children.at(-1).state, 'more');
+  assert.equal(out.children.at(-1).count, 500);
+  assert.ok(bytesOf(out) <= SNAPSHOT_MAX_BYTES);
+});
+
+// Polls fs:scanSnapshot until a reply says done, the scan settled, or 10 s passed.
+async function pollScan(S, id, p) {
+  let settled = false;
+  p.finally(() => { settled = true; });
+  const replies = [];
+  let sawDone = false;
+  let seq = 0;
+  const deadline = Date.now() + 10000;
+  while (!settled && !sawDone && Date.now() < deadline) {
+    const r = await h.call('fs:scanSnapshot', S, id, ++seq);
+    replies.push(r);
+    if (r.done === true) sawDone = true;
+    await new Promise((res) => setImmediate(res));
+  }
+  assert.ok(settled || sawDone, 'the scan ended or a reply said done within 10 s');
+  const result = await p;
+  return { replies, result };
+}
+
+test('fs:scanSnapshot: while the scan runs the reply names the live root and carries children, every reply is under the cap, and a live root above K is trimmed with an exact "more" entry', async () => {
+  stubCount();
+  const dir = h.mkTmp('many');
+  for (let i = 0; i < 2600; i++) fs.writeFileSync(path.join(dir, ('f' + String(i).padStart(4, '0')).padEnd(60, 'x')), 'x');
+  fs.mkdirSync(path.join(dir, 'a-dir'));
+  const S = h.makeSender(61);
+  const { replies, result } = await pollScan(S, 'sc-live', h.call('fs:scan', S, dir, 'sc-live'));
+  assert.equal(result.ok, true);
+  for (const r of replies) assert.ok(bytesOf(r) <= SNAPSHOT_MAX_BYTES, `reply of ${bytesOf(r)} bytes`);
+  const live = replies.filter(r => r.children && r.children.length > 0);
+  assert.ok(live.length >= 3, `${live.length} replies with children`);
+  assert.ok(live.some(r => r.liveRoot === dir));
+  const withMore = live.filter(r => r.children.some(c => c.state === 'more'));
+  assert.ok(withMore.length > 0, 'a reply with a "more" entry');
+  assert.ok(withMore.some(r => r.children.length - 1 < 2000), 'the byte cap acted');
+  for (const r of withMore) {
+    const more = r.children.find(c => c.state === 'more');
+    assert.equal(r.children.length - 1 + more.count, 2601);
+  }
+});
+
+test('fs:scanSnapshot: done and stale replies carry no live fields', async () => {
+  stubCount();
+  const dir = h.mkTmp('few');
+  for (let i = 0; i < 10; i++) fs.writeFileSync(path.join(dir, `f${i}`), 'x');
+  const S = h.makeSender(62);
+  const p = h.call('fs:scan', S, dir, 'sc-done');
+  const running = await h.call('fs:scanSnapshot', S, 'sc-done', 1);
+  assert.equal(running.done, false);
+  assert.ok('children' in running, 'control: a running reply has the live fields');
+  await p;
+  const done = await h.call('fs:scanSnapshot', S, 'sc-done', 2);
+  assert.equal(done.done, true);
+  assert.equal('children' in done, false);
+  assert.equal('liveRoot' in done, false);
+  const stale = await h.call('fs:scanSnapshot', S, 'unknown-id', 3);
+  assert.equal(stale.stale, true);
+  assert.equal('children' in stale, false);
+  assert.equal('liveRoot' in stale, false);
+});
+
+test('fs:scanSnapshot: a single-child scan root names the child as live root', async () => {
+  stubCount();
+  const outer = h.mkTmp('outer');
+  const inner = path.join(outer, 'inner');
+  fs.mkdirSync(inner);
+  for (let i = 0; i < 700; i++) fs.writeFileSync(path.join(inner, `f${i}`), 'x');
+  const S = h.makeSender(63);
+  const { replies, result } = await pollScan(S, 'sc-single', h.call('fs:scan', S, outer, 'sc-single'));
+  assert.equal(result.ok, true);
+  const running = replies.filter(r => r.done === false);
+  assert.ok(running.length > 0, 'control: some reply came mid-scan');
+  assert.ok(running.some(r => r.liveRoot === inner));
 });

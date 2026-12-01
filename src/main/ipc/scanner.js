@@ -5,7 +5,7 @@ const { promisify } = require('util');
 const { ipcMain, app } = require('electron');
 const { stateFor, existingState } = require('../senderState');
 const { createCtrl, cancelScanCtrl } = require('../scanCtrl');
-const { onDirRead, bumpSlot, enterSlot, finishSlot } = require('../liveSlots');
+const { onDirRead, bumpSlot, enterSlot, finishSlot, withLive } = require('../liveSlots');
 const countPass = require('../countPass');
 const { createLastScans } = require('../lastScans');
 const { resolveEstimate } = require('../estimate');
@@ -181,14 +181,15 @@ module.exports = function registerScannerIpc() {
     }
   });
 
-  // Counters only: the reply never grows with the tree.
+  // Counters plus the live root and its children list; the whole reply is capped at SNAPSHOT_MAX_BYTES
+  // (see withLive), so it never grows with the tree.
   ipcMain.handle('fs:scanSnapshot', (event, scanId, seq) => {
     const s = Number.isFinite(seq) ? seq : 0;
     if (typeof scanId !== 'string') return { seq: s, stale: true };
     const st = existingState(event.sender);
     if (st && st.scan && st.scan.id === scanId) {
       const { ctrl, count } = st.scan;
-      return {
+      return withLive({
         seq: s,
         items: ctrl.items,
         bytes: ctrl.bytes,
@@ -196,7 +197,7 @@ module.exports = function registerScannerIpc() {
         count: { state: count.state, items: count.items },
         estimate: st.scan.estimate,
         done: false,
-      };
+      }, ctrl.live);
     }
     if (st && st.endedScanId === scanId) return { seq: s, done: true };
     return { seq: s, stale: true };
