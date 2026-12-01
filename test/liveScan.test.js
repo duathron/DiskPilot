@@ -59,13 +59,15 @@ const hasCls = c => n => n.classes.has(c);
 const observers = [];
 globalThis.ResizeObserver = class { constructor(cb) { observers.push(cb); } observe() {} };
 
-let liveView, scan, S, el, tm;
+let liveView, scan, S, el, tm, bar, pie;
 test.before(async () => {
   S = (await import(STUBS + 'state.js')).S;
   el = (await import(STUBS + 'elements.js')).el;
   scan = await import(JS + 'scan.js');
   liveView = await import(JS + 'liveView.js');
   tm = await import(JS + 'treemap.js');
+  bar = await import(JS + 'barchart.js');
+  pie = await import(JS + 'piechart.js');
 });
 
 const VIEW_BTNS = ['btnViewTree', 'btnViewTreemap', 'btnViewBarchart', 'btnViewPiechart'];
@@ -257,4 +259,429 @@ test('liveLayout: the "more" entry is one sized tile, dropped when its bytes are
   assert.equal(byKey(withBytes, '\u0000more').unsized, false);
   const without = tm.liveLayout([more(0), kid('e', 'done', 10)], 800, 600);
   assert.deepEqual(without.map(c => c.key), ['e']);
+});
+
+// ── Task 10: renderLive ───────────────────────────────────────────────────────
+const file = (p, size) => ({ name: p.split('/').pop(), path: p, isDir: false, size, allocated: size, files: 1, folders: 0, mtime: 1, ext: '', error: false, children: null });
+const dir = (p, children) => {
+  const size = children.reduce((t, c) => t + c.size, 0);
+  return { name: p.split('/').pop(), path: p, isDir: true, size, allocated: size, files: children.length, folders: 0, mtime: 1, ext: '', error: false, children };
+};
+const snap = (liveRoot, children) => ({ liveRoot, children });
+const svg = () => el.treemapContainer.children.find(c => c.tag === 'svg');
+const cell = key => walk(svg(), n => n.dataset && n.dataset.key === key)[0];
+const texts = g => walk(g, n => n.tag === 'text').map(t => t.textContent);
+const tiles = () => walk(svg(), hasCls('tm-cell'));
+const MORE = '\u0000more';
+// Identity checks with booleans: a failed assert.equal on two fake elements would carry circular objects.
+const same = (a, b) => assert.ok(a === b, 'the same node is kept');
+const differs = (a, b) => assert.ok(a !== b, 'a new node is built');
+
+function liveSetup(reset = true) {
+  freshEls();
+  el.treemapContainer = new FakeEl('div');
+  el.chartBreadcrumb = new FakeEl('div');
+  S.tree = null; S.scanning = true; S.rootPath = '/r'; S.viewPath = null; S.liveTree = null; S.currentView = 'treemap';
+  if (reset) tm.resetLive();
+}
+
+test('renderLive: one tile per child, sized tiles show their bytes, pending tiles show only their name', () => {
+  liveSetup();
+  // Measured with the real layout code at 800x600: a 660x600, b 139.7x567, pend and p2 69.9x33 each,
+  // so the pending tiles show their name and never a size.
+  tm.renderLive(snap('/r', [kid('a', 'done', 5000), kid('b', 'scanning', 1000), kid('pend', 'pending'), kid('p2', 'pending')]));
+  assert.equal(tiles().length, 4);
+  assert.deepEqual(texts(cell('a')), ['a', '5000']);
+  assert.deepEqual(texts(cell('b')), ['b', '1000']);
+  assert.deepEqual(texts(cell('pend')), ['pend']);
+  for (const g of tiles()) {
+    const ts = walk(g, n => n.tag === 'text');
+    assert.equal(ts[0].classes.has('tm-name'), true);
+    if (ts[1]) assert.equal(ts[1].classes.has('tm-size'), true);
+    assert.equal(walk(g, n => n.tag === 'title').length, 0);
+  }
+});
+
+test('renderLive: the size line goes through fmt', () => {
+  liveSetup();
+  globalThis.__fmt = (n) => `F(${n})`;
+  try {
+    tm.renderLive(snap('/r', [kid('a', 'done', 5000)]));
+    const t = texts(cell('a'));
+    assert.ok(t.includes('F(5000)'), t.join('|'));
+    assert.ok(!t.includes('5000'));
+  } finally { globalThis.__fmt = undefined; }
+});
+
+test('renderLive: a pending entry never shows a byte value even when the snapshot carries one', () => {
+  liveSetup();
+  // Alone it fills the whole 800x600 area, which is room enough for a size line: only its state keeps it away.
+  tm.renderLive(snap('/r', [kid('pend', 'pending', 999)]));
+  assert.deepEqual(texts(cell('pend')), ['pend']);
+  assert.equal(walk(cell('pend'), n => n.tag === 'title').length, 0);
+  assert.equal(Number(cell('pend').children[0].attrs.width) + 3, 800, 'control: the tile is large');
+  tm.resetLive();
+  el.treemapContainer = new FakeEl('div');
+  tm.renderLive(snap('/r', [kid('pend', 'pending', 999), kid('e', 'done', 10)]));
+  const g = cell('pend');
+  assert.ok(g, 'control: the pending tile exists');
+  for (const t of texts(g)) assert.ok(!t.includes('999'), t);
+  assert.equal(walk(g, n => n.tag === 'title').length, 0);
+});
+
+test('renderLive: a tile moves pending to scanning to done on the same group', () => {
+  liveSetup();
+  const rectOf = g => g.children.find(c => c.tag === 'rect');
+  tm.renderLive(snap('/r', [kid('p', 'pending')]));
+  const g = cell('p');
+  assert.equal(g.classes.has('tm-live-pending'), true);
+  assert.equal(rectOf(g).attrs.fill, 'url(#tm-hatch)');
+  assert.deepEqual(texts(g), ['p']);
+  tm.renderLive(snap('/r', [kid('p', 'scanning', 0)]));
+  same(cell('p'), g);
+  assert.equal(g.classes.has('tm-live-scanning'), true);
+  assert.equal(g.classes.has('tm-live-pending'), false);
+  assert.equal('fill' in rectOf(g).attrs, false);
+  assert.deepEqual(texts(g), ['p']);
+  tm.renderLive(snap('/r', [kid('p', 'done', 500)]));
+  same(cell('p'), g);
+  assert.equal(g.classes.has('tm-live-done'), true);
+  assert.equal(g.classes.has('tm-live-scanning'), false);
+  assert.equal('fill' in rectOf(g).attrs, false);
+  assert.deepEqual(texts(g), ['p', '500']);
+  assert.equal(tiles().length, 1);
+});
+
+test('renderLive: labels follow the data on the same tile', () => {
+  liveSetup();
+  const centred = () => {
+    for (const g of tiles()) {
+      const r = g.children.find(c => c.tag === 'rect');
+      const cx = Number(r.attrs.x) + Number(r.attrs.width) / 2;
+      const cy = Number(r.attrs.y) + Number(r.attrs.height) / 2;
+      const ts = walk(g, n => n.tag === 'text');
+      for (const t of ts) near(Number(t.attrs.x), cx, 0.01, 'x of ' + t.textContent);
+      // the name moves up when a size line sits under it
+      const ys = ts.length === 2 ? [cy - 9, cy + 10] : [cy];
+      ts.forEach((t, i) => near(Number(t.attrs.y), ys[i], 0.01, 'y of ' + t.textContent));
+    }
+  };
+  // Tile sizes at 800x600 measured with the real layout code: tick 3 gives a 50x600 (room for the name only),
+  // tick 4 gives a less than 1 px wide a.
+  tm.renderLive(snap('/r', [kid('a', 'scanning', 5000), { name: '', state: 'more', bytes: 1000, count: 5 }]));
+  const gA = cell('a'), gMore = cell(MORE);
+  assert.ok(gA && gMore);
+  assert.deepEqual(texts(gA), ['a', '5000']);
+  assert.deepEqual(texts(gMore), ['5 more', '1000']);
+  centred();
+  tm.renderLive(snap('/r', [kid('a', 'scanning', 9000), { name: '', state: 'more', bytes: 3000, count: 7 }]));
+  same(cell('a'), gA);
+  same(cell(MORE), gMore);
+  assert.deepEqual(texts(gA), ['a', '9000']);
+  assert.deepEqual(texts(gMore), ['7 more', '3000']);
+  centred();
+  tm.renderLive(snap('/r', [kid('a', 'scanning', 9000), kid('big', 'done', 135000)]));
+  same(cell('a'), gA);
+  assert.deepEqual(texts(gA), ['a']);
+  centred();
+  tm.renderLive(snap('/r', [kid('a', 'scanning', 9000), kid('big', 'done', 9000000000)]));
+  same(cell('a'), gA);
+  assert.deepEqual(texts(gA), []);
+  centred();
+  tm.renderLive(snap('/r', [kid('a', 'scanning', 9500)]));
+  same(cell('a'), gA);
+  assert.deepEqual(texts(gA), ['a', '9500']);
+  centred();
+});
+
+test('renderLive: the "more" entry is labelled from its count', () => {
+  liveSetup();
+  tm.renderLive(snap('/r', [{ name: '', state: 'more', bytes: 50, count: 5 }]));
+  assert.ok(texts(cell(MORE)).includes('5 more'));
+  assert.ok(!texts(cell(MORE)).includes(''), 'the empty name is never a label');
+});
+
+test('renderLive: neutral colour and state marks', () => {
+  liveSetup();
+  tm.renderLive(snap('/r', [kid('a', 'done', 100), kid('s', 'scanning', 50), kid('p', 'pending')]));
+  for (const g of tiles()) for (const c of g.classes) assert.ok(!/^tm-t\d$/.test(c), c);
+  for (const r of walk(svg(), n => n.tag === 'rect')) assert.ok(!String(r.attrs.fill || '').includes('tm-g'), String(r.attrs.fill));
+  assert.equal(cell('s').classes.has('tm-live-scanning'), true);
+  assert.equal(cell('a').classes.has('tm-live-done'), true);
+  assert.equal(cell('p').children.find(c => c.tag === 'rect').attrs.fill, 'url(#tm-hatch)');
+  assert.equal(walk(svg(), n => n.tag === 'pattern' && n.attrs.id === 'tm-hatch').length, 1);
+  for (const g of tiles()) { assert.equal(g.classes.has('tm-cell'), true); assert.equal(g.classes.has('tm-live'), true); }
+  tm.renderLive(snap('/r', [kid('a', 'done', 100), kid('s', 'scanning', 50), kid('p', 'pending')]));
+  assert.equal(walk(svg(), n => n.tag === 'pattern').length, 1, 'the pattern is not added again');
+});
+
+test('renderLive: keyed update reuses the svg and each tile\'s group', () => {
+  liveSetup();
+  tm.renderLive(snap('/r', [kid('a', 'done', 100)]));
+  const svg1 = svg(), gA = cell('a');
+  const w1 = Number(gA.children[0].attrs.width);
+  assert.ok(cell('b') === undefined, 'control: no b yet');
+  tm.renderLive(snap('/r', [kid('a', 'done', 900), kid('b', 'done', 100)]));
+  same(svg(), svg1);
+  same(cell('a'), gA);
+  assert.notEqual(Number(gA.children[0].attrs.width), w1);
+  assert.ok(cell('b'), 'a new group exists for b');
+  assert.equal(el.treemapContainer.children.filter(c => c.tag === 'svg').length, 1);
+});
+
+test('renderLive: a tile whose name is gone from the snapshot is removed', () => {
+  liveSetup();
+  tm.renderLive(snap('/r', [kid('a', 'done', 100), kid('b', 'done', 100)]));
+  assert.ok(cell('b'));
+  tm.renderLive(snap('/r', [kid('a', 'done', 100)]));
+  assert.ok(cell('b') === undefined, 'b is gone');
+  assert.equal(walk(svg(), hasCls('tm-cell')).length, 1);
+  // the name comes back later: it gets a tile again
+  tm.renderLive(snap('/r', [kid('a', 'done', 100), kid('b', 'done', 100)]));
+  assert.ok(cell('b'));
+  assert.equal(walk(svg(), hasCls('tm-cell')).length, 2);
+});
+
+test('renderLive: a container without room has no tiles, and they come back with the room', () => {
+  for (const [w, h] of [[0, 0], [800, 3], [3, 600]]) {
+    liveSetup();
+    const two = snap('/r', [kid('a', 'done', 100), kid('b', 'done', 100)]);
+    tm.renderLive(two);
+    assert.equal(tiles().length, 2, 'control: two tiles with room');
+    const first = svg();
+    const c = el.treemapContainer, orig = c.getBoundingClientRect;
+    c.getBoundingClientRect = () => ({ width: w, height: h, left: 0, top: 0, right: w, bottom: h });
+    try {
+      assert.doesNotThrow(() => tm.renderLive(two));
+      assert.equal(tiles().length, 0, `${w}x${h}`);
+      same(svg(), first);
+    } finally { c.getBoundingClientRect = orig; }
+    tm.renderLive(two);
+    assert.equal(tiles().length, 2, `${w}x${h} back`);
+    same(svg(), first);
+  }
+});
+
+test('renderLive: after the first render the container is never cleared again', () => {
+  liveSetup();
+  tm.renderLive(snap('/r', [kid('a', 'done', 100)]));
+  const first = svg();
+  assert.ok(first);
+  let sets = 0;
+  Object.defineProperty(el.treemapContainer, 'innerHTML', { set() { sets++; }, get() { return ''; }, configurable: true });
+  tm.renderLive(snap('/r', [kid('a', 'done', 200)]));
+  assert.equal(sets, 0);
+  same(svg(), first);
+});
+
+test('renderLive: live tiles take no clicks, no context menu, no double click', () => {
+  liveSetup();
+  tm.renderLive(snap('/r', [kid('a', 'done', 100), kid('b', 'scanning', 10), kid('p', 'pending')]));
+  assert.equal(tiles().length, 3, 'control: tiles exist');
+  for (const g of tiles()) {
+    assert.equal(Object.keys(g.listeners).length, 0);
+    for (const type of ['click', 'contextmenu', 'dblclick']) {
+      const e = g.fire(type);
+      assert.equal(e.defaultPrevented, false, type);
+      assert.equal(S.viewPath, null, type);
+    }
+  }
+});
+
+test('renderLive: names are text and are truncated exactly', () => {
+  liveSetup();
+  const recorded = [];
+  const orig = Object.getOwnPropertyDescriptor(FakeEl.prototype, 'innerHTML');
+  Object.defineProperty(FakeEl.prototype, 'innerHTML', { get() { return ''; }, set(v) { if (v !== '') recorded.push(v); this.children = []; this._text = ''; }, configurable: true });
+  try {
+    const name = '<img src=x onerror=alert(1)>' + ' '.repeat(172);
+    assert.equal(name.length, 200);
+    tm.renderLive(snap('/r', [kid(name, 'done', 100)]));
+    const g = cell(name);
+    assert.ok(g);
+    const rect = g.children.find(c => c.tag === 'rect');
+    const tileWidth = Number(rect.attrs.width) + 3;
+    const maxChars = Math.max(3, Math.floor((tileWidth - 16) / 7.5));
+    assert.ok(maxChars < 200, 'control: the name is longer than the room');
+    assert.equal(texts(g)[0], name.slice(0, maxChars - 1) + '…');
+    tm.resetLive();
+    el.treemapContainer = new FakeEl('div');
+    tm.renderLive(snap('/r', [kid('0123456789', 'done', 100)]));
+    assert.equal(texts(cell('0123456789'))[0], '0123456789');
+    assert.deepEqual(recorded, []);
+  } finally {
+    Object.defineProperty(FakeEl.prototype, 'innerHTML', orig);
+  }
+});
+
+test('renderLive: refuses to paint once the final tree is set', () => {
+  liveSetup();
+  tm.renderLive(snap('/r', [kid('a', 'done', 100)]));
+  assert.ok(svg(), 'control: without a tree it paints');
+  tm.resetLive();
+  el.treemapContainer = new FakeEl('div');
+  S.tree = dir('/r', [file('/r/a', 1)]);
+  tm.renderLive(snap('/r', [kid('a', 'done', 100)]));
+  assert.equal(el.treemapContainer.children.length, 0);
+  S.tree = null;
+  assert.doesNotThrow(() => tm.renderLive(null));
+  assert.doesNotThrow(() => tm.renderLive(undefined));
+  assert.equal(el.treemapContainer.children.length, 0);
+});
+
+test('renderLive: the breadcrumb shows the live root and its crumbs are inert', () => {
+  liveSetup();
+  const crumbs = () => el.chartBreadcrumb.children.filter(c => c.classes.has('crumb'));
+  tm.renderLive(snap('/r/only', [kid('a', 'done', 100)]));
+  assert.deepEqual(crumbs().map(c => c.textContent), ['r', 'only']);
+  const e = crumbs()[0].fire('click');
+  assert.equal(S.viewPath, null);
+  assert.equal(e.defaultPrevented, false);
+  tm.renderLive(snap('/r', [kid('a', 'done', 100)]));
+  assert.deepEqual(crumbs().map(c => c.textContent), ['r']);
+  // a backslash is an ordinary name character in a path that starts with a slash, a separator otherwise
+  S.rootPath = '/r/a\\b';
+  tm.renderLive(snap('/r/a\\b/c\\d', [kid('a', 'done', 100)]));
+  assert.deepEqual(crumbs().map(c => c.textContent), ['a\\b', 'c\\d']);
+  S.rootPath = 'C:\\Users';
+  tm.renderLive(snap('C:\\Users\\x', [kid('a', 'done', 100)]));
+  assert.deepEqual(crumbs().map(c => c.textContent), ['Users', 'x']);
+  S.rootPath = null;
+  assert.doesNotThrow(() => tm.renderLive(snap('', [kid('a', 'done', 100)])));
+  S.rootPath = '/r';
+});
+
+test('renderLive: after a drawing error the next call rebuilds everything, whoever called it', () => {
+  const three = snap('/r', [kid('a', 'done', 1), kid('b', 'done', 2), kid('c', 'done', 3)]);
+  const rebuilt = (kept) => {
+    assert.equal(el.treemapContainer.children.filter(c => c.tag === 'svg').length, 1);
+    assert.equal(tiles().length, 3);
+    assert.deepEqual(tiles().map(g => g.dataset.key).sort(), ['a', 'b', 'c']);
+    if (kept) differs(svg(), kept);
+  };
+  // (a) the first call fails when the svg is appended
+  {
+    liveSetup();
+    const c = el.treemapContainer, orig = c.appendChild;
+    let thrown = 0;
+    c.appendChild = function (n) { if (n.tag === 'svg' && !thrown) { thrown++; throw new Error('draw'); } return orig.call(this, n); };
+    try { assert.throws(() => tm.renderLive(snap('/r', [kid('a', 'done', 1)])), /draw/); } finally { c.appendChild = orig; }
+    assert.equal(thrown, 1);
+    tm.renderLive(three);
+    rebuilt(null);
+  }
+  // (b) a later call fails while it creates the second new group
+  {
+    liveSetup();
+    tm.renderLive(snap('/r', [kid('a', 'done', 1)]));
+    const kept = svg();
+    assert.ok(kept);
+    const origNS = document.createElementNS;
+    let gs = 0, thrown = 0;
+    document.createElementNS = (ns, t) => { if (t === 'g' && ++gs === 2) { thrown++; throw new Error('draw'); } return origNS(ns, t); };
+    try { assert.throws(() => tm.renderLive(three), /draw/); } finally { document.createElementNS = origNS; }
+    assert.equal(thrown, 1);
+    tm.renderLive(three);
+    rebuilt(kept);
+  }
+  // (c) the resize path fails while it measures the container
+  {
+    liveSetup();
+    observers.length = 0;
+    tm.setupTreemap();
+    const cb = observers.at(-1);
+    assert.equal(typeof cb, 'function');
+    tm.renderLive(snap('/r', [kid('a', 'done', 1)]));
+    const kept = svg();
+    assert.ok(kept);
+    S.liveTree = snap('/r', [kid('a', 'done', 1)]);
+    el.chartWrap.style.display = 'flex';
+    const c = el.treemapContainer, orig = c.getBoundingClientRect;
+    let thrown = 0;
+    c.getBoundingClientRect = () => { thrown++; throw new Error('draw'); };
+    try { assert.throws(() => cb(), /draw/); } finally { c.getBoundingClientRect = orig; }
+    assert.ok(thrown >= 1);
+    tm.renderLive(three);
+    rebuilt(kept);
+  }
+});
+
+test('resize while live keeps the live tiles (treemap, bar chart and pie chart observers)', () => {
+  liveSetup();
+  observers.length = 0;
+  tm.setupTreemap(); bar.setupBarchart(); pie.setupPiechart();
+  assert.equal(observers.length, 3);
+  const live = snap('/r', [kid('a', 'done', 100), kid('b', 'scanning', 10), kid('p', 'pending')]);
+  tm.renderLive(live);
+  S.liveTree = live;
+  assert.equal(tiles().length, 3, 'control: the live tiles are drawn');
+  el.chartWrap.style.display = 'flex';
+  for (const view of ['barchart', 'piechart', 'treemap']) {
+    S.currentView = view;
+    for (const cb of observers) cb();
+    assert.ok(svg(), 'the live svg is still there in ' + view);
+    assert.equal(walk(svg(), hasCls('tm-cell')).length, 3, view);
+  }
+  S.currentView = 'treemap';
+});
+
+test('treemap full view: a full render drops the live svg, so a later live render starts anew', () => {
+  liveSetup();
+  tm.renderLive(snap('/r', [kid('a', 'done', 100), kid('b', 'done', 100)]));
+  const kept = svg();
+  assert.ok(kept);
+  S.tree = dir('/r', [file('/r/a', 10)]);
+  S.scanning = false;
+  tm.renderTreemap();   // no initTreemap and no resetLive call: the full render has to do it itself
+  assert.ok(!el.treemapContainer.children.includes(kept), 'the live svg is gone');
+  S.tree = null;
+  S.scanning = true;
+  tm.renderLive(snap('/r', [kid('only', 'done', 100)]));
+  assert.equal(el.treemapContainer.children.filter(c => c.tag === 'svg').length, 1);
+  differs(svg(), kept);
+  assert.equal(tiles().length, 1);
+  assert.equal(walk(svg(), hasCls('tm-live')).length, 1);
+});
+
+test('resize after the scan ended does not draw live tiles', () => {
+  liveSetup();
+  observers.length = 0;
+  tm.setupTreemap();
+  const cb = observers.at(-1);
+  S.tree = null; S.scanning = false;
+  S.liveTree = snap('/r', [kid('a', 'done', 100)]);
+  el.chartWrap.style.display = 'flex';
+  S.currentView = 'treemap';
+  cb();
+  assert.equal(el.treemapContainer.children.length, 0);
+  S.scanning = true;
+  cb();
+  assert.equal(tiles().length, 1, 'control: while scanning the same callback draws the tile');
+  S.liveTree = null;
+});
+
+test('treemap full view: size-0 children are still dropped (the relaxed filter is live-only)', () => {
+  liveSetup(false); // pins: the full render resets the live state itself
+  S.tree = dir('/r', [file('/r/z', 0), file('/r/f', 10)]);
+  S.scanning = false;
+  tm.initTreemap();
+  tm.renderTreemap();
+  const cells = walk(el.treemapContainer, hasCls('tm-cell'));
+  assert.equal(cells.length, 1);
+  assert.ok(!texts(cells[0]).includes('z'));
+  assert.ok(texts(cells[0]).includes('f'));
+  S.tree = null;
+});
+
+test('treemap full view: the live guard does not hide a real render', () => {
+  liveSetup(false); // pins: the full render resets the live state itself
+  S.tree = dir('/r', [file('/r/a', 10), file('/r/b', 5)]);
+  S.scanning = false;
+  tm.initTreemap();
+  tm.renderTreemap();
+  const cells = walk(el.treemapContainer, hasCls('tm-cell'));
+  assert.equal(cells.length, 2);
+  assert.ok(cells.every(g => [...g.classes].some(c => /^tm-t\d$/.test(c))));
+  assert.equal(walk(el.treemapContainer, hasCls('tm-live')).length, 0);
+  S.tree = null;
 });
