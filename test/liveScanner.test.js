@@ -188,6 +188,18 @@ test('withLive: a long liveRoot and currentPath shrink the children so the whole
   assert.ok(rs.children.length - 1 > keptBig, `${rs.children.length - 1} vs ${keptBig}`);
 });
 
+test('withLive: for every cap the whole reply stays under it', () => {
+  const base = { seq: 1, items: 1, bytes: 1, currentPath: 'p'.repeat(1024), count: { state: 'running', items: 0 }, estimate: null, done: false };
+  const live = { liveRoot: '/r', slots: Array.from({ length: 3000 }, (_, i) => ({ name: 'n' + i, bytes: i + 1, state: 'done' })), decided: true };
+  let withMore = 0;
+  for (let cap = 2000; cap <= 2300; cap++) {
+    const r = withLive(base, live, cap);
+    assert.ok(bytesOf(r) <= cap, `cap ${cap}: reply of ${bytesOf(r)} bytes`);
+    if (r.children.some(c => c.state === 'more')) withMore++;
+  }
+  assert.ok(withMore > 0, 'control: at least one reply has a "more" entry');
+});
+
 test('withLive: when the computed child budget is 0 or less the children list is empty', () => {
   const base = { seq: 1, items: 1, bytes: 1, currentPath: 'p'.repeat(1024), count: { state: 'running', items: 0 }, estimate: null, done: false };
   const live = { liveRoot: '/r', slots: Array.from({ length: 3000 }, (_, i) => ({ name: 'n' + i, bytes: i + 1, state: 'done' })), decided: true };
@@ -209,7 +221,7 @@ test('withLive: with short names and room left K limits the list to 2000 plus on
 // Polls fs:scanSnapshot until a reply says done, the scan settled, or 10 s passed.
 async function pollScan(S, id, p) {
   let settled = false;
-  p.finally(() => { settled = true; });
+  p.finally(() => { settled = true; }).catch(() => {});
   const replies = [];
   let sawDone = false;
   let seq = 0;
