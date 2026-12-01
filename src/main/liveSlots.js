@@ -29,4 +29,20 @@ function onDirRead(live, nodePath, entries) {
   if (nodePath === live.liveRoot) live.slots = buildSlots(entries);
 }
 
-module.exports = { createLiveState, onDirRead };
+// One slot read per call. All three are no-ops without live state, without slots or without a slot index.
+function bumpSlot(live, slot, bytes) {
+  if (!live || !live.slots || slot === undefined) return;
+  live.slots[slot].bytes += bytes;
+}
+
+function enterSlot(live, slot) {
+  if (!live || !live.slots || slot === undefined) return;
+  live.slots[slot].state = 'scanning';
+}
+
+function finishSlot(live, slot) {
+  if (!live || !live.slots || slot === undefined) return;
+  live.slots[slot].state = 'done';
+}
+
+module.exports = { createLiveState, onDirRead, bumpSlot, enterSlot, finishSlot };

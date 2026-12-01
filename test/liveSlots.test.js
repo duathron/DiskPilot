@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
-const { createLiveState, onDirRead } = require('../src/main/liveSlots');
+const { createLiveState, onDirRead, bumpSlot, enterSlot, finishSlot } = require('../src/main/liveSlots');
 
 const D = (name, dir) => ({ name, isDirectory: () => dir });
 
@@ -64,4 +64,56 @@ test('onDirRead: an empty scan root gives zero slots, not null', () => {
   onDirRead(live, '/r', []);
   assert.equal(live.liveRoot, '/r');
   assert.deepEqual(live.slots, []);
+});
+
+const twoSlots = () => {
+  const live = createLiveState();
+  onDirRead(live, '/r', [D('a', false), D('b', false)]);
+  return live;
+};
+
+test('bumpSlot: touches exactly one slot and reads the slot array exactly once (O(1))', () => {
+  const live = twoSlots();
+  const real = live.slots;
+  let reads = 0;
+  live.slots = new Proxy(real, {
+    get(t, k, r) {
+      if (typeof k === 'string' && /^\d+$/.test(k)) reads++;
+      return Reflect.get(t, k, r);
+    },
+  });
+  bumpSlot(live, 1, 4096);
+  assert.equal(reads, 1);
+  assert.deepEqual([real[0].bytes, real[1].bytes], [0, 4096]);
+});
+
+test('bumpSlot: accumulates across calls', () => {
+  const live = twoSlots();
+  bumpSlot(live, 0, 4);
+  bumpSlot(live, 0, 6);
+  assert.equal(live.slots[0].bytes, 10);
+  assert.equal(live.slots[1].bytes, 0);
+});
+
+test('bumpSlot, enterSlot, finishSlot: no-ops without live state, without slots, or with an undefined slot index', () => {
+  const fns = [(l, s) => bumpSlot(l, s, 5), enterSlot, finishSlot];
+  for (const fn of fns) {
+    assert.doesNotThrow(() => fn(null, 0));
+    assert.doesNotThrow(() => fn(undefined, 0));
+    const noSlots = createLiveState();
+    assert.doesNotThrow(() => fn(noSlots, 0));
+    assert.equal(noSlots.slots, null);
+    const live = twoSlots();
+    assert.doesNotThrow(() => fn(live, undefined));
+    assert.deepEqual(live.slots, [{ name: 'a', bytes: 0, state: 'pending' }, { name: 'b', bytes: 0, state: 'pending' }]);
+  }
+});
+
+test('enterSlot and finishSlot move a slot pending to scanning to done', () => {
+  const live = twoSlots();
+  assert.equal(live.slots[0].state, 'pending');
+  enterSlot(live, 0);
+  assert.deepEqual(live.slots.map(s => s.state), ['scanning', 'pending']);
+  finishSlot(live, 0);
+  assert.deepEqual(live.slots.map(s => s.state), ['done', 'pending']);
 });
