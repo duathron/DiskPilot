@@ -45,4 +45,83 @@ function finishSlot(live, slot) {
   live.slots[slot].state = 'done';
 }
 
-module.exports = { createLiveState, onDirRead, bumpSlot, enterSlot, finishSlot };
+// Heap of the best K finished slots. The root is the worst kept one: smallest bytes, then the highest index.
+function worse(a, b) {
+  return a.bytes < b.bytes || (a.bytes === b.bytes && a.i > b.i);
+}
+
+function siftDown(h, k) {
+  const n = h.length;
+  for (;;) {
+    let m = k;
+    const l = 2 * k + 1;
+    const r = l + 1;
+    if (l < n && worse(h[l], h[m])) m = l;
+    if (r < n && worse(h[r], h[m])) m = r;
+    if (m === k) return;
+    [h[k], h[m]] = [h[m], h[k]];
+    k = m;
+  }
+}
+
+function siftUp(h, k) {
+  while (k > 0) {
+    const p = (k - 1) >> 1;
+    if (!worse(h[k], h[p])) return;
+    [h[k], h[p]] = [h[p], h[k]];
+    k = p;
+  }
+}
+
+// Which slots a snapshot carries: all scanning slots first, then finished slots by size (ties by slot index),
+// then pending slots in scan order; at most K of them. Anything left out is summed in one trailing 'more'
+// entry (totals minus kept, so the sums are exact). Two O(n) passes (one counts the scanning slots, one
+// selects and adds up the totals) and O(n log K) for the selection; only the at most K kept entries are sorted. The input is not touched.
+function pickChildren(slots, K = 2000) {
+  const scanning = [];
+  const pending = [];
+  const heap = [];
+  let totBytes = 0;
+  let scanKept = 0;
+  // scanning slots are always kept (up to K), so the heap only gets what is left of K
+  let scanCount = 0;
+  for (let i = 0; i < slots.length; i++) if (slots[i].state === 'scanning') scanCount++;
+  const heapCap = Math.max(0, K - scanCount);
+
+  for (let i = 0; i < slots.length; i++) {
+    const s = slots[i];
+    totBytes += s.bytes;
+    if (s.state === 'scanning') {
+      if (scanKept < K) { scanning.push(i); scanKept++; }
+    } else if (s.state === 'pending') {
+      if (pending.length < K) pending.push(i);
+    } else if (heapCap > 0) {
+      const e = { i, bytes: s.bytes };
+      if (heap.length < heapCap) {
+        heap.push(e);
+        siftUp(heap, heap.length - 1);
+      } else if (worse(heap[0], e)) {
+        heap[0] = e;
+        siftDown(heap, 0);
+      }
+    }
+  }
+
+  heap.sort((a, b) => b.bytes - a.bytes || a.i - b.i);
+  const order = scanning.concat(heap.map(e => e.i));
+  for (let j = 0; j < pending.length && order.length < K; j++) order.push(pending[j]);
+
+  const out = [];
+  let keptBytes = 0;
+  for (const i of order) {
+    const s = slots[i];
+    out.push({ name: s.name, bytes: s.bytes, state: s.state });
+    keptBytes += s.bytes;
+  }
+  if (order.length < slots.length) {
+    out.push({ name: '', bytes: totBytes - keptBytes, state: 'more', count: slots.length - order.length });
+  }
+  return out;
+}
+
+module.exports = { createLiveState, onDirRead, bumpSlot, enterSlot, finishSlot, pickChildren };
