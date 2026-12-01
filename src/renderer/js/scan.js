@@ -11,6 +11,9 @@ export const STOP_NOTICE_MS = 3000;
 export const STOPPING_TEXT  = 'Stopping…';
 export const STOP_SLOW_TEXT = 'Still stopping — one folder takes long to list';
 export const POLL_GAP_MS    = 330;
+export const VIEW_BUSY_TITLE = 'Available when the scan is done';
+
+const _viewTitles = new Map(); // view button -> its own title while the busy title is shown
 
 let _stopTimer = null;
 let _loadingId = null; // scanId whose finished result is being pulled (Cancel is ignored then)
@@ -23,9 +26,11 @@ function _clearStopTimer() {
 export function showState(s) {
   el.stateOnboarding.style.display = s === 'onboarding' ? 'flex'    : 'none';
   el.stateEmpty.style.display      = s === 'empty'      ? 'flex'    : 'none';
+  el.scanHeader.style.display      = (s === 'scanning' || s === 'live') ? 'flex' : 'none';
   el.stateScanning.style.display   = s === 'scanning'   ? 'flex'    : 'none';
   el.treeWrap.style.display        = s === 'tree'       ? 'flex'    : 'none';
-  el.chartWrap.style.display       = s === 'chart'      ? 'flex'    : 'none';
+  el.chartWrap.style.display       = (s === 'chart' || s === 'live') ? 'flex' : 'none';
+  el.chartWrap.classList.toggle('is-live', s === 'live');
   if (el.featurePanel) el.featurePanel.style.display = s === 'panel' ? 'flex' : 'none';
   el.gridHeader.style.visibility   = s === 'tree'       ? 'visible' : 'hidden';
   if (el.filterBar) el.filterBar.classList.toggle('hidden', s !== 'tree' || !S.tree);
@@ -37,7 +42,7 @@ export function showState(s) {
   // Track current view in state
   if (s === 'tree' || s === 'panel') S.currentView = s;
   // Sync view-toggle active state
-  const hasTree = !!S.tree;
+  const hasTree = !!S.tree; // false while live: S.tree stays null until the final tree
   el.btnViewTree    .classList.toggle('view-active', s === 'tree');
   el.btnViewTreemap .classList.toggle('view-active', s === 'chart' && S.currentView === 'treemap');
   el.btnViewBarchart.classList.toggle('view-active', s === 'chart' && S.currentView === 'barchart');
@@ -221,6 +226,16 @@ export function setToolbarBusy(busy) {
   el.btnViewTreemap .disabled = busy || !S.tree;
   el.btnViewBarchart.disabled = busy || !S.tree;
   el.btnViewPiechart.disabled = busy || !S.tree;
+  // While busy the view buttons explain why they are off; the original titles come back afterwards.
+  for (const b of [el.btnViewTree, el.btnViewTreemap, el.btnViewBarchart, el.btnViewPiechart]) {
+    if (busy) {
+      if (!_viewTitles.has(b)) _viewTitles.set(b, b.title);
+      b.title = VIEW_BUSY_TITLE;
+    } else if (_viewTitles.has(b)) {
+      b.title = _viewTitles.get(b);
+      _viewTitles.delete(b);
+    }
+  }
 }
 
 // ── Progress polling ──────────────────────────────────────────────────────────
