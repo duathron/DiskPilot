@@ -237,6 +237,40 @@ function _render() {
   container.appendChild(svg);
 }
 
+// ── Live layout (pure) ────────────────────────────────────────────────────────
+// Tiles of a running scan. Entries without a size yet (pending, or scanning with 0 bytes) all get
+// the same nominal area, shrunk together so that they never take more than a quarter of the map;
+// sized entries share the rest in proportion to their bytes. Finished entries without bytes are dropped.
+export const LIVE_MIN_W = 64, LIVE_MIN_H = 36;
+const LIVE_MORE_KEY = '\u0000more';
+
+export function liveLayout(children, width, height) {
+  const recs = [];
+  for (const child of children) {
+    const unsized = child.state === 'pending' || (child.state === 'scanning' && child.bytes === 0);
+    if (!unsized && !(child.bytes > 0)) continue;
+    recs.push({ key: child.state === 'more' ? LIVE_MORE_KEY : child.name, child, unsized });
+  }
+  if (!recs.length) return [];
+  const total   = width * height;
+  const n       = recs.filter(r => r.unsized).length;
+  const sized   = recs.filter(r => !r.unsized);
+  const sizedBytes = sized.reduce((t, r) => t + r.child.bytes, 0);
+  let unsizedArea = 0, sizedShare = 0;
+  if (sized.length) {
+    unsizedArea = Math.min(LIVE_MIN_W * LIVE_MIN_H, 0.25 * total / n);
+    sizedShare  = total - n * unsizedArea;
+  } else {
+    unsizedArea = total / n;
+  }
+  const items = recs
+    .map(r => ({ node: r, area: r.unsized ? unsizedArea : (r.child.bytes / sizedBytes) * sizedShare }))
+    .sort((a, b) => b.area - a.area);
+  const cells = [];
+  _squarify(items, 0, 0, width, height, cells);
+  return cells.map(c => ({ key: c.node.key, child: c.node.child, x: c.x, y: c.y, w: c.w, h: c.h, unsized: c.node.unsized }));
+}
+
 // ── Squarify layout (Bruls, Huizing, van Wijk) ────────────────────────────────
 function _squarify(items, x, y, w, h, result) {
   if (items.length === 0) return;

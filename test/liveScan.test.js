@@ -56,12 +56,16 @@ globalThis.sessionStorage = { setItem() {}, getItem() {} };
 const walk = (n, pred, out = []) => { if (pred(n)) out.push(n); n.children.forEach(c => walk(c, pred, out)); return out; };
 const hasCls = c => n => n.classes.has(c);
 
-let liveView, scan, S, el;
+const observers = [];
+globalThis.ResizeObserver = class { constructor(cb) { observers.push(cb); } observe() {} };
+
+let liveView, scan, S, el, tm;
 test.before(async () => {
   S = (await import(STUBS + 'state.js')).S;
   el = (await import(STUBS + 'elements.js')).el;
   scan = await import(JS + 'scan.js');
   liveView = await import(JS + 'liveView.js');
+  tm = await import(JS + 'treemap.js');
 });
 
 const VIEW_BTNS = ['btnViewTree', 'btnViewTreemap', 'btnViewBarchart', 'btnViewPiechart'];
@@ -180,4 +184,77 @@ test('setToolbarBusy: view buttons are disabled with the tooltip while busy and 
   assert.equal(el.btnViewTree.title, 'Other title');
   assert.equal(el.btnViewTreemap.title, 'Treemap view');
   S.tree = null;
+});
+
+// ── Task 9: live layout ───────────────────────────────────────────────────────
+const kid = (name, state, bytes = 0) => ({ name, bytes, state });
+const area = c => c.w * c.h;
+const near = (a, b, tol, msg) => assert.ok(Math.abs(a - b) <= tol, `${msg || ''} ${a} vs ${b}`);
+const byKey = (cells, k) => cells.find(c => c.key === k);
+
+test('liveLayout: pending tiles all have the same area and sized tiles share the rest in proportion', () => {
+  const cells = tm.liveLayout([kid('a', 'done', 3000), kid('b', 'done', 1000), kid('p1', 'pending'), kid('p2', 'pending')], 800, 600);
+  assert.equal(cells.length, 4);
+  const min = tm.LIVE_MIN_W * tm.LIVE_MIN_H;
+  near(area(byKey(cells, 'p1')), min, 1e-6);
+  near(area(byKey(cells, 'p2')), min, 1e-6);
+  near(area(byKey(cells, 'a')) / area(byKey(cells, 'b')), 3, 1e-6);
+  near(cells.reduce((t, c) => t + area(c), 0), 480000, 1e-3);
+});
+
+test('liveLayout: the unsized share is capped at 25 percent and the tiles shrink together', () => {
+  const kids = Array.from({ length: 2000 }, (_, i) => kid('p' + i, 'pending'));
+  kids.push(kid('big', 'done', 1000));
+  const cells = tm.liveLayout(kids, 800, 600);
+  const pend = cells.filter(c => c.unsized);
+  assert.equal(pend.length, 2000);
+  near(pend.reduce((t, c) => t + area(c), 0), 120000, 1e-3);
+  for (const c of pend) near(area(c), area(pend[0]), 1e-6);
+  near(area(byKey(cells, 'big')), 360000, 1e-3);
+});
+
+test('liveLayout: nothing sized yet, the pending tiles fill the whole area equally', () => {
+  const cells = tm.liveLayout(['a', 'b', 'c', 'd'].map(n => kid(n, 'pending')), 800, 600);
+  assert.equal(cells.length, 4);
+  for (const c of cells) near(area(c), 120000, 1e-3);
+});
+
+test('liveLayout: a scanning tile with 0 bytes is drawn like a pending one, a done tile with 0 bytes is dropped', () => {
+  const cells = tm.liveLayout([kid('s', 'scanning', 0), kid('d', 'done', 0), kid('e', 'done', 10)], 800, 600);
+  assert.deepEqual(cells.map(c => c.key).sort(), ['e', 's']);
+  assert.equal(byKey(cells, 's').unsized, true);
+  assert.equal(byKey(cells, 'e').unsized, false);
+  // a scanning tile that already has bytes is a sized tile
+  const withBytes = tm.liveLayout([kid('s', 'scanning', 5), kid('e', 'done', 10)], 800, 600);
+  assert.equal(byKey(withBytes, 's').unsized, false);
+  near(area(byKey(withBytes, 's')) / area(byKey(withBytes, 'e')), 0.5, 1e-6);
+});
+
+test('liveLayout: the biggest tile is laid out first, whatever the order of the children', () => {
+  const cells = tm.liveLayout([kid('p', 'pending'), kid('small', 'done', 1), kid('big', 'done', 100)], 800, 600);
+  const big = byKey(cells, 'big');
+  assert.equal(big.x, 0);
+  assert.equal(big.y, 0);
+  assert.ok(area(big) > area(byKey(cells, 'small')) && area(byKey(cells, 'small')) > area(byKey(cells, 'p')), 'sizes ordered');
+});
+
+test('liveLayout: a pending entry with bytes set is still unsized', () => {
+  const cells = tm.liveLayout([kid('p', 'pending', 999), kid('e', 'done', 10)], 800, 600);
+  assert.equal(byKey(cells, 'p').unsized, true);
+  near(area(byKey(cells, 'p')), tm.LIVE_MIN_W * tm.LIVE_MIN_H, 1e-3);
+  assert.equal(tm.LIVE_MIN_W * tm.LIVE_MIN_H, 2304);
+  // a byte value far above the nominal area must not change the tile either
+  const huge = tm.liveLayout([kid('p', 'pending', 1000000), kid('e', 'done', 10)], 800, 600);
+  assert.equal(byKey(huge, 'p').unsized, true);
+  near(area(byKey(huge, 'p')), 2304, 1e-3);
+});
+
+test('liveLayout: the "more" entry is one sized tile, dropped when its bytes are 0', () => {
+  const more = (bytes) => ({ name: '', state: 'more', bytes, count: 5 });
+  const withBytes = tm.liveLayout([more(50), kid('e', 'done', 10)], 800, 600);
+  assert.deepEqual(withBytes.map(c => c.key).sort(), ['\u0000more', 'e']);
+  assert.equal(byKey(withBytes, '\u0000more').child.count, 5);
+  assert.equal(byKey(withBytes, '\u0000more').unsized, false);
+  const without = tm.liveLayout([more(0), kid('e', 'done', 10)], 800, 600);
+  assert.deepEqual(without.map(c => c.key), ['e']);
 });
