@@ -685,3 +685,167 @@ test('treemap full view: the live guard does not hide a real render', () => {
   assert.equal(walk(el.treemapContainer, hasCls('tm-live')).length, 0);
   S.tree = null;
 });
+
+// ── Task 11: snapshot intake ──────────────────────────────────────────────────
+let _seq = 0;
+const live = (children, over = {}) => ({ seq: ++_seq, items: 1, bytes: 1, currentPath: '/r/a', count: { state: 'running', items: 0 }, estimate: null, done: false, liveRoot: '/r', children, ...over });
+
+function intakeEls() {
+  freshEls();
+  for (const k of ['scanProgressBar', 'scanCurrentSize', 'scanCurrentPath', 'scanNotice', 'scanHeadline', 'btnCancelScan', 'treemapContainer', 'chartBreadcrumb']) el[k] = new FakeEl('div');
+}
+function setDt(over = {}) {
+  Object.assign(globalThis.window.dt, { scan: async () => ({ ok: false, cancelled: true }), scanSnapshot: async () => ({ seq: 1, stale: true }), releaseScan() {}, scanChunk: async () => ({ ok: false }), ...over });
+}
+// Starts a scan that ends at once (this clears the module state), then puts a running scan in place.
+async function begin() {
+  intakeEls();
+  setDt();
+  await scan.triggerScan('/r');
+  intakeEls();
+  scan.showState('scanning');
+  S.scanning = true; S.stopping = false; S.scanId = 'scan-1'; S.scanStart = 1000; S.tree = null; S.rootPath = '/r';
+  return scan.createPoll('scan-1');
+}
+const tileOf = (name) => walk(el.treemapContainer, n => n.dataset && n.dataset.key === name)[0];
+const svgOf = () => el.treemapContainer.children.find(c => c.tag === 'svg');
+const one = () => [kid('a', 'scanning', 100)];
+
+test('live intake: before 300 ms the snapshot is kept but the view does not switch', async () => {
+  const poll = await begin();
+  const reply = live(one());
+  assert.equal(scan.applySnapshot(poll, reply, 1299), true);
+  assert.ok(S.liveTree === reply, 'the reply is kept');
+  assert.equal(el.chartWrap.style.display, 'none');
+});
+
+test('live intake: the first non-empty snapshot at 300 ms switches to the live view and draws it', async () => {
+  const poll = await begin();
+  const reply = live(one());
+  assert.equal(scan.applySnapshot(poll, reply, 1300), true);
+  assert.equal(el.chartWrap.style.display, 'flex');
+  assert.equal(el.scanHeader.style.display, 'flex');
+  assert.ok(tileOf('a'), 'a tile for the child');
+});
+
+test('live intake: an empty children list never switches', async () => {
+  const poll = await begin();
+  assert.equal(scan.applySnapshot(poll, live([]), 6000), true, 'control: the reply was accepted');
+  assert.equal(el.chartWrap.style.display, 'none');
+  assert.equal(el.scanHeader.style.display, 'flex', 'control: the scanning header is up');
+  assert.equal(svgOf(), undefined);
+});
+
+test('live intake: once live, later snapshots update in place', async () => {
+  const poll = await begin();
+  assert.equal(scan.applySnapshot(poll, live(one()), 1300), true);
+  const svg1 = svgOf(), g1 = tileOf('a');
+  assert.ok(svg1 && g1, 'control: live after the first');
+  const second = live([kid('a', 'done', 500)]);
+  assert.equal(scan.applySnapshot(poll, second, 1700), true);
+  assert.ok(svgOf() === svg1, 'same svg');
+  assert.ok(tileOf('a') === g1, 'same group');
+  assert.ok(S.liveTree === second);
+  assert.ok(g1.classes.has('tm-live-done'));
+  // the view switches only once: later replies never call showState('live') again
+  const cl = el.chartWrap.classList, origToggle = cl.toggle;
+  let liveToggles = 0;
+  cl.toggle = (c, on) => { if (c === 'is-live') liveToggles++; return origToggle(c, on); };
+  try {
+    assert.equal(scan.applySnapshot(poll, live([kid('a', 'done', 600)]), 2100), true);
+    const third = live([kid('a', 'done', 700)]);
+    assert.equal(scan.applySnapshot(poll, third, 2500), true);
+    assert.equal(liveToggles, 0);
+    assert.ok(S.liveTree === third);
+    assert.deepEqual(texts(tileOf('a')), ['a', '700'], 'the tile is still updated');
+    scan.showState('live');
+    assert.equal(liveToggles, 1, 'control: the counter sees a switch');
+  } finally { cl.toggle = origToggle; }
+});
+
+test('live intake: a rejected reply never reaches the live view', async () => {
+  const cases = [
+    ['another scan id', (p) => ({ poll: scan.createPoll('other'), reply: live(one()) })],
+    ['not scanning', () => { S.scanning = false; return {}; }],
+    ['stopping', () => { S.stopping = true; return {}; }],
+    ['poll stopped', (p) => { p.stop(); return {}; }],
+    ['done', () => ({ reply: live(one(), { done: true }) })],
+    ['stale', () => ({ reply: live(one(), { stale: true }) })],
+    ['older seq', (p) => { p.lastSeq = 100; return { reply: live(one(), { seq: 5 }) }; }],
+  ];
+  for (const [name, setup] of cases) {
+    const p0 = await begin();
+    const o = setup(p0);
+    S.liveTree = null;
+    const r = scan.applySnapshot(o.poll || p0, o.reply || live(one()), 6000);
+    assert.equal(r, false, name);
+    assert.ok(S.liveTree === null, name);
+    assert.equal(el.chartWrap.style.display, 'none', name);
+  }
+  const p1 = await begin();
+  assert.equal(scan.applySnapshot(p1, live(one()), 6000), true, 'control: the same reply on a good state is accepted');
+  assert.equal(el.chartWrap.style.display, 'flex');
+});
+
+test('live intake: an accepted reply without a children list updates the bar only', async () => {
+  for (const children of [undefined, null, 'abc', { length: 3 }]) {
+    const poll = await begin();
+    assert.equal(scan.applySnapshot(poll, live(children), 6000), true, String(children));
+    assert.equal(el.scanCurrentPath.textContent, '/r/a');
+    assert.ok(S.liveTree === null);
+    assert.equal(el.chartWrap.style.display, 'none');
+  }
+});
+
+test('live intake: a drawing error does not stop the progress', async () => {
+  const poll = await begin();
+  const errors = [];
+  const origErr = console.error;
+  console.error = (...a) => { errors.push(a); };
+  const c = el.treemapContainer, orig = c.appendChild;
+  let thrown = 0;
+  const boom = new Error('draw');
+  c.appendChild = function (n) { if (n.tag === 'svg' && !thrown) { thrown++; throw boom; } return orig.call(this, n); };
+  try {
+    const reply = live(one(), { currentPath: '/r/first' });
+    let r;
+    assert.doesNotThrow(() => { r = scan.applySnapshot(poll, reply, 1300); });
+    assert.equal(thrown, 1);
+    assert.equal(r, true);
+    assert.equal(el.scanCurrentPath.textContent, '/r/first');
+    assert.equal(errors.length, 1);
+    assert.ok(errors[0][1] === boom, 'the error is passed on to the log');
+    const next = live([kid('a', 'done', 1), kid('b', 'done', 2), kid('c', 'done', 3)], { currentPath: '/r/second' });
+    assert.equal(scan.applySnapshot(poll, next, 1700), true);
+    assert.equal(el.scanCurrentPath.textContent, '/r/second');
+    assert.equal(errors.length, 1, 'nothing more is logged');
+    assert.equal(el.treemapContainer.children.filter(x => x.tag === 'svg').length, 1);
+    assert.equal(walk(el.treemapContainer, hasCls('tm-live')).length, 3);
+  } finally {
+    c.appendChild = orig;
+    console.error = origErr;
+  }
+});
+
+test('triggerScan: a new scan clears the previous live tree and the live switch before it starts', async () => {
+  const poll = await begin();
+  assert.equal(scan.applySnapshot(poll, live(one()), 1300), true);
+  assert.equal(el.chartWrap.style.display, 'flex', 'control: the first scan is live');
+  assert.ok(S.liveTree !== null);
+  let atCall;
+  setDt({ scan: async () => { atCall = S.liveTree; return { ok: false, cancelled: true }; } });
+  await scan.triggerScan('/r');
+  assert.ok(atCall === null, 'cleared before the scan call');
+  // a second scan, put in place by hand (begin() would clear the state again)
+  intakeEls();
+  scan.showState('scanning');
+  S.scanning = true; S.stopping = false; S.scanId = 'scan-1'; S.scanStart = 1000; S.tree = null; S.rootPath = '/r';
+  const poll2 = scan.createPoll('scan-1');
+  assert.equal(scan.applySnapshot(poll2, live(one()), 1299), true);
+  assert.equal(el.chartWrap.style.display, 'none');
+  assert.equal(el.treemapContainer.children.length, 0);
+  assert.equal(scan.applySnapshot(poll2, live(one()), 1300), true);
+  assert.equal(el.chartWrap.style.display, 'flex');
+  assert.ok(svgOf(), 'the new container has an svg');
+  assert.ok(tileOf('a'), 'with a tile for the child');
+});

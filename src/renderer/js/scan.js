@@ -6,6 +6,8 @@ import { startScanView } from './chartNav.js';
 import { rebuildTree, countNodes } from './treeTransfer.js';
 import { PARTIAL_BANNER_TEXT, scanDoneStatus } from './partial.js';
 import { progressView } from './progress.js';
+import { shouldGoLive } from './liveView.js';
+import { renderLive, resetLive } from './treemap.js';
 
 export const STOP_NOTICE_MS = 3000;
 export const STOPPING_TEXT  = 'Stopping…';
@@ -16,6 +18,7 @@ export const VIEW_BUSY_TITLE = 'Available when the scan is done';
 const _viewTitles = new Map(); // view button -> its own title while the busy title is shown
 
 let _stopTimer = null;
+let _liveShown = false; // the live treemap is on screen for the running scan
 let _loadingId = null; // scanId whose finished result is being pulled (Cancel is ignored then)
 
 function _clearStopTimer() {
@@ -84,6 +87,7 @@ export async function triggerScan(dirPath) {
   sessionStorage.setItem('dt-lastPath', p);
   el.pathInput.value = p;
 
+  endLive();   // nothing of an earlier scan's live view may carry over
   showState('scanning');
   el.scanHeadline.textContent    = 'Scanning…';
   el.scanCurrentPath.textContent = p;
@@ -269,7 +273,29 @@ export function applySnapshot(poll, reply, now = Date.now()) {
   el.scanCurrentSize.textContent = view.label;
   el.scanCurrentPath.textContent = reply.currentPath;
   updateStatusBar('Scanning… ' + view.label, reply.currentPath);
+  // A drawing error must not stop bar and label for the rest of the scan: pollLoop does not catch here.
+  try { showLive(reply, now); } catch (err) { console.error('Live view update failed:', err); }
   return true;
+}
+
+// ── Live treemap ──────────────────────────────────────────────────────────────
+// Called only for a reply that applySnapshot accepted. The live view starts once, after the delay, with
+// something to draw, and is then updated in place by every later reply.
+function showLive(reply, now) {
+  if (!Array.isArray(reply.children)) return;
+  S.liveTree = reply;
+  if (shouldGoLive({ elapsedMs: now - S.scanStart, children: reply.children, live: _liveShown })) {
+    showState('live');
+    _liveShown = true;
+  }
+  if (_liveShown) renderLive(reply);
+}
+
+// Forgets the live view of the scan before: at the start of a scan and when a finished result takes over.
+function endLive() {
+  S.liveTree = null;
+  _liveShown = false;
+  resetLive();
 }
 
 const defaultDeps = {
