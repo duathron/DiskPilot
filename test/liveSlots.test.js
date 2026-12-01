@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
-const { createLiveState, onDirRead, bumpSlot, enterSlot, finishSlot, pickChildren } = require('../src/main/liveSlots');
+const { createLiveState, onDirRead, bumpSlot, enterSlot, finishSlot, pickChildren, SNAPSHOT_MAX_BYTES } = require('../src/main/liveSlots');
 
 const D = (name, dir) => ({ name, isDirectory: () => dir });
 
@@ -143,7 +143,7 @@ test('pickChildren: fewer slots than K are all returned, in priority order, with
 
 test('pickChildren: above K returns K entries plus one exact "more" entry', () => {
   const slots = mk(2500, i => ({ bytes: (i * 7919) % 10007 + 1 }));
-  const out = pickChildren(slots);
+  const out = pickChildren(slots, 2000, Infinity);
   assert.equal(out.length, 2001);
   const more = out[2000];
   const kept = out.slice(0, 2000);
@@ -157,11 +157,11 @@ test('pickChildren: above K returns K entries plus one exact "more" entry', () =
 });
 
 test('pickChildren: default K is 2000', () => {
-  const a = pickChildren(mk(2001, () => ({ bytes: 1 })));
+  const a = pickChildren(mk(2001, () => ({ bytes: 1 })), 2000, Infinity);
   assert.equal(a.length, 2001);
   assert.equal(a.at(-1).state, 'more');
   assert.equal(a.at(-1).count, 1);
-  const b = pickChildren(mk(2000, () => ({ bytes: 1 })));
+  const b = pickChildren(mk(2000, () => ({ bytes: 1 })), 2000, Infinity);
   assert.equal(b.length, 2000);
   assert.equal(b.some(c => c.state === 'more'), false);
 });
@@ -218,7 +218,7 @@ test('pickChildren: never sorts more than K + 1 elements and the sort stays chea
   Array.prototype.toSorted = wrap(origToSorted);
   let out;
   try {
-    out = pickChildren(slots);
+    out = pickChildren(slots, 2000, Infinity);
   } finally {
     Array.prototype.sort = origSort;
     Array.prototype.toSorted = origToSorted;
@@ -233,4 +233,51 @@ test('pickChildren: does not mutate or reorder its input', () => {
   const before = JSON.stringify(slots);
   pickChildren(slots, 10);
   assert.equal(JSON.stringify(slots), before);
+});
+
+test('SNAPSHOT_MAX_BYTES is 131072', () => {
+  assert.equal(SNAPSHOT_MAX_BYTES, 131072);
+});
+
+test('pickChildren: 3000 slots with 200-character names are trimmed to the byte budget and the rest is still summed', () => {
+  const slots = Array.from({ length: 3000 }, (_, i) => ({ name: 'n' + i + 'x'.repeat(200), bytes: i + 1, state: 'done' }));
+  const out = pickChildren(slots);
+  assert.ok(Buffer.byteLength(JSON.stringify({ liveRoot: '/root', children: out })) <= SNAPSHOT_MAX_BYTES - 16384);
+  const kept = out.slice(0, -1);
+  const more = out.at(-1);
+  assert.ok(kept.length < 500, `kept ${kept.length}`);
+  assert.ok(kept.length > 200, `kept ${kept.length}`);
+  assert.equal(more.state, 'more');
+  assert.equal(more.count, 3000 - kept.length);
+  assert.equal(sum(kept) + more.bytes, sum(slots));
+  const keptNames = new Set(kept.map(c => c.name));
+  const minKept = Math.min(...kept.map(c => c.bytes));
+  const maxLeft = Math.max(...slots.filter(s => !keptNames.has(s.name)).map(s => s.bytes));
+  assert.ok(minKept >= maxLeft, `${minKept} < ${maxLeft}`);
+});
+
+test('pickChildren: with short names K limits the list, not the byte cap', () => {
+  const slots = Array.from({ length: 2500 }, (_, i) => ({ name: `file-${String(i).padStart(4, '0')}.dat`, bytes: i + 1, state: 'done' }));
+  const out = pickChildren(slots);
+  assert.equal(out.length, 2001);
+  assert.equal(out.at(-1).state, 'more');
+  assert.equal(out.at(-1).count, 500);
+});
+
+test('pickChildren: with 40-character names the byte cap limits the list below K', () => {
+  const slots = Array.from({ length: 2500 }, (_, i) => ({ name: ('f' + String(i).padStart(4, '0')).padEnd(40, 'x'), bytes: i + 1, state: 'done' }));
+  assert.ok(Buffer.byteLength(JSON.stringify(pickChildren(slots, 2000, Infinity))) > SNAPSHOT_MAX_BYTES);
+  const out = pickChildren(slots);
+  assert.ok(Buffer.byteLength(JSON.stringify({ liveRoot: '/var/folders/ab/cdefgh/T/diskpilot-test-live-AbC123', children: out })) <= SNAPSHOT_MAX_BYTES);
+  const kept = out.length - 1;
+  assert.ok(kept >= 1300, `kept ${kept}`);
+  assert.ok(kept < 1500, `kept ${kept}`);
+  assert.equal(kept + out.at(-1).count, 2500);
+});
+
+test('pickChildren: with budget room left it does not trim', () => {
+  const slots = Array.from({ length: 100 }, (_, i) => ({ name: `entry-${i}.txt`, bytes: i + 1, state: 'done' }));
+  const out = pickChildren(slots);
+  assert.equal(out.length, 100);
+  assert.equal(out.some(c => c.state === 'more'), false);
 });
