@@ -1092,3 +1092,149 @@ test('handover: a drawing error at the end leaves the finished status and the ev
   assert.equal(statusLog.at(-1), 'Scan complete');
   assert.equal(tracked.filter(([n]) => n === 'scan_complete').length, 1);
 });
+
+// ── Pins for the live treemap view (details of the drawing code) ─────────────
+const SVG_NAMESPACE = 'http://www.w3.org/2000/svg';
+
+// Runs fn with the container reporting the given size; the size is gone again afterwards.
+function withRoom(c, w, h, fn) {
+  const orig = c.getBoundingClientRect;
+  c.getBoundingClientRect = () => ({ width: w, height: h, left: 0, top: 0, right: w, bottom: h });
+  try { return fn(); } finally { c.getBoundingClientRect = orig; }
+}
+
+test('liveLayout: nothing to draw gives an empty list', () => {
+  assert.deepEqual(tm.liveLayout([], 800, 600), []);
+  assert.deepEqual(tm.liveLayout([kid('d', 'done', 0)], 800, 600), []);
+  assert.equal(tm.liveLayout([kid('e', 'done', 10)], 800, 600).length, 1, 'control: a sized tile is drawn');
+});
+
+test('renderLive: every element is created in the SVG namespace with the expected tag', () => {
+  liveSetup();
+  const made = [];
+  const origNS = document.createElementNS;
+  document.createElementNS = (ns, t) => { made.push([ns, t]); return origNS(ns, t); };
+  try {
+    tm.renderLive(snap('/r', [kid('a', 'done', 100), kid('p', 'pending')]));
+  } finally { document.createElementNS = origNS; }
+  assert.ok(made.length >= 8, 'control: the svg, defs, pattern, rects, groups and labels were made');
+  for (const [ns, t] of made) assert.equal(ns, SVG_NAMESPACE, t);
+  assert.deepEqual([...new Set(made.map(([, t]) => t))].sort(), ['defs', 'g', 'pattern', 'rect', 'svg', 'text']);
+});
+
+test('renderLive: the zoom reset button sits in front of the svg, and the svg carries zoom and size', () => {
+  liveSetup();
+  tm.initTreemap();   // zoom 1x
+  tm.renderLive(snap('/r', [kid('a', 'done', 100)]));
+  assert.deepEqual(el.treemapContainer.children.map(c => c.tag), ['button', 'svg']);
+  const btn = el.treemapContainer.children[0];
+  assert.equal(btn.classes.has('tm-zoom-reset'), true);
+  assert.equal(btn.title, 'Reset zoom  (or double-click map)');
+  assert.equal(btn.style.display, 'none', 'not zoomed: the button is hidden');
+  const s = svg();
+  assert.equal(s.style.transform, 'translate(0px, 0px) scale(1)');
+  assert.equal(s.style.transformOrigin, '0 0');
+  assert.equal(s.attrs.width, 800);
+  assert.equal(s.attrs.height, 600);
+  withRoom(el.treemapContainer, 500, 300, () => tm.renderLive(snap('/r', [kid('a', 'done', 100)])));
+  same(svg(), s);
+  assert.equal(s.attrs.width, 500);
+  assert.equal(s.attrs.height, 300);
+});
+
+test('renderLive: the hatch pattern for pending tiles has exactly its two bars', () => {
+  liveSetup();
+  tm.renderLive(snap('/r', [kid('p', 'pending')]));
+  const defs = svg().children[0];
+  assert.equal(defs.tag, 'defs');
+  assert.equal(defs.children.length, 1);
+  const pat = defs.children[0];
+  assert.equal(pat.tag, 'pattern');
+  assert.deepEqual(pat.attrs, { id: 'tm-hatch', width: 8, height: 8, patternUnits: 'userSpaceOnUse', patternTransform: 'rotate(45)' });
+  assert.deepEqual(pat.children.map(r => [r.tag, r.attrs]), [
+    ['rect', { width: 8, height: 8, fill: '#cbd5e1' }],
+    ['rect', { width: 4, height: 8, fill: '#94a3b8' }],
+  ]);
+});
+
+test('renderLive: a tile group is a cell and a live tile, in that order, with rounded corners', () => {
+  liveSetup();
+  tm.renderLive(snap('/r', [kid('a', 'done', 100)]));
+  const g = cell('a');
+  assert.equal(g.className, 'tm-cell tm-live tm-live-done');
+  assert.equal(g.children[0].tag, 'rect');
+  assert.equal(g.children[0].attrs.rx, 4);
+});
+
+test('renderLive: a container exactly 4 px wide or high still draws its tile', () => {
+  for (const [w, h] of [[4, 600], [800, 4]]) {
+    liveSetup();
+    withRoom(el.treemapContainer, w, h, () => tm.renderLive(snap('/r', [kid('a', 'done', 100)])));
+    assert.equal(tiles().length, 1, `${w}x${h}`);
+  }
+  liveSetup();
+  withRoom(el.treemapContainer, 3.9, 600, () => tm.renderLive(snap('/r', [kid('a', 'done', 100)])));
+  assert.equal(tiles().length, 0, 'control: below 4 px there is no tile');
+});
+
+test('renderLive: the name needs a tile wider than 40 and higher than 16, the size one wider than 60 and higher than 46', () => {
+  const labels = (w, h) => {
+    liveSetup();
+    withRoom(el.treemapContainer, w, h, () => tm.renderLive(snap('/r', [kid('a', 'done', 100)])));
+    return texts(cell('a'));
+  };
+  assert.deepEqual(labels(800, 600), ['a', '100'], 'control: a big tile has both labels');
+  assert.deepEqual(labels(41, 100), ['a']);
+  assert.deepEqual(labels(40, 100), []);
+  assert.deepEqual(labels(30, 100), []);
+  assert.deepEqual(labels(100, 17), ['a']);
+  assert.deepEqual(labels(100, 16), []);
+  assert.deepEqual(labels(100, 10), []);
+  assert.deepEqual(labels(61, 100), ['a', '100']);
+  assert.deepEqual(labels(60, 100), ['a']);
+  assert.deepEqual(labels(200, 47), ['a', '100']);
+  assert.deepEqual(labels(200, 46), ['a']);
+  assert.deepEqual(labels(200, 30), ['a']);
+});
+
+test('renderLive: the breadcrumb takes names from paths with trailing separators, and shows nameless paths as they are', () => {
+  liveSetup();
+  const crumbs = () => el.chartBreadcrumb.children.filter(c => c.classes.has('crumb')).map(c => c.textContent);
+  const at = (rootPath, liveRoot) => { S.rootPath = rootPath; tm.renderLive(snap(liveRoot, [kid('a', 'done', 100)])); return crumbs(); };
+  try {
+    assert.deepEqual(at('/r', '/r/only'), ['r', 'only'], 'control');
+    assert.deepEqual(at('/r/', '/r/only/'), ['r', 'only']);
+    assert.deepEqual(at('C:\\Users\\', 'C:\\Users\\x\\'), ['Users', 'x']);
+    assert.deepEqual(at('/', '/'), ['/']);
+    assert.deepEqual(at('/r', '/'), ['r', ''], 'a nameless crumb is empty text');
+  } finally { S.rootPath = '/r'; }
+});
+
+test('renderLive: a live root that is not a non-empty string adds no crumb', () => {
+  liveSetup();
+  const crumbs = () => el.chartBreadcrumb.children.filter(c => c.classes.has('crumb')).map(c => c.textContent);
+  tm.renderLive(snap('/r/only', [kid('a', 'done', 100)]));
+  assert.deepEqual(crumbs(), ['r', 'only'], 'control: a string live root adds its crumb');
+  for (const bad of [null, undefined, '', 5, {}]) {
+    tm.renderLive(snap(bad, [kid('a', 'done', 100)]));
+    assert.deepEqual(crumbs(), ['r'], String(bad));
+  }
+});
+
+test('treemap full view: the container and the breadcrumb are cleared with an empty string', () => {
+  liveSetup(false);
+  const recorded = [];
+  const orig = Object.getOwnPropertyDescriptor(FakeEl.prototype, 'innerHTML');
+  Object.defineProperty(FakeEl.prototype, 'innerHTML', { get() { return ''; }, set(v) { recorded.push(v); this.children = []; this._text = ''; }, configurable: true });
+  try {
+    S.tree = dir('/r', [file('/r/a', 10)]);
+    S.scanning = false;
+    tm.initTreemap();
+    tm.renderTreemap();
+  } finally {
+    Object.defineProperty(FakeEl.prototype, 'innerHTML', orig);
+    S.tree = null;
+  }
+  assert.ok(recorded.length >= 2, 'control: both were cleared');
+  assert.deepEqual(recorded.filter(v => v !== ''), []);
+});
