@@ -377,3 +377,78 @@ test('withLive: a budget of exactly 0 gives an empty list, not a lone "more" ent
   assert.deepEqual(withLive({ seq: 1 }, live, emptyLen + 256), { seq: 1, liveRoot: '/r', children: [] });
   assert.deepEqual(withLive({ seq: 1 }, live, emptyLen + 255), { seq: 1, liveRoot: '/r', children: [] });
 });
+
+const replyBytes = (r) => Buffer.byteLength(JSON.stringify(r));
+const multiSlots = (n, ch, len) => Array.from({ length: n }, (_, i) => ({ name: ch.repeat(len) + i, bytes: i, state: 'done' }));
+
+// How many children a count by characters (JSON.stringify(child).length) would keep for a budget.
+const charCountKept = (slots, maxBytes) => {
+  let used = 1;
+  let n = 0;
+  for (const s of slots) {
+    used += JSON.stringify({ name: s.name, bytes: s.bytes, state: s.state }).length + 1;
+    if (used > maxBytes) break;
+    n++;
+  }
+  return n;
+};
+
+for (const [label, ch] of [['3-byte (CJK)', '漢'], ['4-byte (emoji)', '\u{1F600}']]) {
+  test(`pickChildren: the byte budget counts bytes, not characters, for ${label} names`, () => {
+    const slots = multiSlots(3000, ch, 20);
+    const budget = 20000;
+    const out = pickChildren(slots, 2000, budget);
+    const kept = out.filter(c => c.state !== 'more');
+    assert.ok(kept.length < charCountKept(slots, budget), 'fewer children than a character count would keep');
+    assert.ok(kept.length > 0);
+    assert.ok(replyBytes(out) <= budget + 256, 'list stays in the byte budget (plus the more entry)');
+  });
+
+  test(`withLive: the whole reply stays at most the cap in bytes for ${label} names, root and path`, () => {
+    const slots = multiSlots(3000, ch, 20);
+    const base = { seq: 5, currentPath: '漢'.repeat(1024) };
+    const live = { liveRoot: '漢'.repeat(10000), slots };
+    const reply = withLive(base, live);
+    assert.ok(replyBytes(reply) <= SNAPSHOT_MAX_BYTES, `reply is ${replyBytes(reply)} bytes`);
+    assert.equal(reply.liveRoot, live.liveRoot);
+    const emptyLen = replyBytes({ ...base, liveRoot: live.liveRoot, children: [] });
+    const charBudget = SNAPSHOT_MAX_BYTES - (JSON.stringify({ ...base, liveRoot: live.liveRoot, children: [] }).length) - 256;
+    assert.ok(reply.children.filter(c => c.state !== 'more').length < charCountKept(slots, charBudget));
+    assert.ok(emptyLen + 256 < SNAPSHOT_MAX_BYTES);
+  });
+}
+
+for (const [label, ch] of [['lone surrogate', '\ud800'], ['control character', '\u0001']]) {
+  for (const withSlots of [false, true]) {
+    test(`withLive: a ${label} root of 32767 units over the cap gives no root and no children (${withSlots ? 'with' : 'without'} slots)`, () => {
+      const base = { seq: 2, currentPath: ch.repeat(1024) };
+      const live = { liveRoot: ch.repeat(32767), slots: withSlots ? [dn('a', 1), dn('b', 2)] : null };
+      const reply = withLive(base, live);
+      assert.ok(replyBytes({ ...base, liveRoot: live.liveRoot, children: [] }) > SNAPSHOT_MAX_BYTES, 'precondition: over the cap');
+      assert.equal(reply.liveRoot, null);
+      assert.deepEqual(reply.children, []);
+      assert.equal(reply.seq, 2);
+      assert.ok(replyBytes(reply) <= SNAPSHOT_MAX_BYTES);
+    });
+  }
+}
+
+test('withLive: a reply without children that fits the cap to the byte keeps the live root, one byte less drops it', () => {
+  for (const withSlots of [false, true]) {
+    const live = { liveRoot: '/r', slots: withSlots ? [dn('a', 1)] : null };
+    const emptyLen = replyBytes({ seq: 1, liveRoot: '/r', children: [] });
+    assert.deepEqual(withLive({ seq: 1 }, live, emptyLen), { seq: 1, liveRoot: '/r', children: [] });
+    assert.deepEqual(withLive({ seq: 1 }, live, emptyLen - 1), { seq: 1, liveRoot: null, children: [] });
+  }
+});
+
+test('withLive: a surrogate root that just fits the default cap keeps its root', () => {
+  const base = { seq: 3, currentPath: '\ud800'.repeat(1024) };
+  const n = Math.floor((SNAPSHOT_MAX_BYTES - replyBytes({ ...base, liveRoot: '', children: [] })) / 6);
+  const live = { liveRoot: '\ud800'.repeat(n), slots: [dn('a', 1)] };
+  assert.ok(replyBytes({ ...base, liveRoot: live.liveRoot, children: [] }) <= SNAPSHOT_MAX_BYTES);
+  const reply = withLive(base, live);
+  assert.equal(reply.liveRoot, live.liveRoot);
+  assert.deepEqual(reply.children, []);
+  assert.ok(replyBytes(reply) <= SNAPSHOT_MAX_BYTES);
+});

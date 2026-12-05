@@ -205,8 +205,10 @@ test('withLive: when the computed child budget is 0 or less the children list is
   const live = { liveRoot: '/r', slots: Array.from({ length: 3000 }, (_, i) => ({ name: 'n' + i, bytes: i + 1, state: 'done' })), decided: true };
   const full = withLive(base, live);
   assert.ok(full.children.length > 0, 'control: with the full cap there are children');
-  assert.deepEqual(withLive(base, live, 300).children, []);
-  assert.deepEqual(withLive(base, live, 300), { ...base, liveRoot: '/r', children: [] });
+  const tight = Buffer.byteLength(JSON.stringify({ ...base, liveRoot: '/r', children: [] })) + 100;
+  assert.deepEqual(withLive(base, live, tight).children, []);
+  assert.deepEqual(withLive(base, live, tight), { ...base, liveRoot: '/r', children: [] });
+  assert.deepEqual(withLive(base, live, 300), { ...base, liveRoot: null, children: [] });
 });
 
 test('withLive: with short names and room left K limits the list to 2000 plus one "more" entry', () => {

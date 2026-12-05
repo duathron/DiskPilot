@@ -136,14 +136,19 @@ function pickChildren(slots, K = 2000, maxBytes = SNAPSHOT_MAX_BYTES - 16384 - 2
 }
 
 // The running snapshot reply: base plus the live root and the capped children list. The whole serialized
-// reply stays at most cap bytes (liveRoot up to 32767 characters, currentPath up to 1024 are accounted for);
-// 256 bytes stay free for the trailing 'more' entry. No room means an empty list.
+// reply stays at most cap bytes, in every return. If the reply without children (base, live root, an empty
+// list) is already over cap in bytes (a lone surrogate or a control character is 6 bytes in JSON), the reply
+// carries no live root (null) and no children. Otherwise 256 bytes stay free for the trailing 'more' entry
+// and the rest is the children budget; no room means an empty list and the live root is kept.
 function withLive(base, live, cap = SNAPSHOT_MAX_BYTES) {
   const liveRoot = live && typeof live.liveRoot === 'string' ? live.liveRoot : null;
-  if (!live || !live.slots) return { ...base, liveRoot, children: [] };
-  const budget = cap - Buffer.byteLength(JSON.stringify({ ...base, liveRoot, children: [] })) - 256;
-  if (budget <= 0) return { ...base, liveRoot, children: [] };
-  return { ...base, liveRoot, children: pickChildren(live.slots, 2000, budget) };
+  const emptyLen = Buffer.byteLength(JSON.stringify({ ...base, liveRoot, children: [] }));
+  const tooBig = emptyLen > cap;
+  const root = tooBig ? null : liveRoot;
+  if (!live || !live.slots) return { ...base, liveRoot: root, children: [] };
+  const budget = tooBig ? 0 : cap - emptyLen - 256;
+  if (budget <= 0) return { ...base, liveRoot: root, children: [] };
+  return { ...base, liveRoot: root, children: pickChildren(live.slots, 2000, budget) };
 }
 
 module.exports = { createLiveState, onDirRead, bumpSlot, enterSlot, finishSlot, pickChildren, withLive, SNAPSHOT_MAX_BYTES };
