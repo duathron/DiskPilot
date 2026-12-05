@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
-const { createLiveState, onDirRead, bumpSlot, enterSlot, finishSlot, pickChildren, SNAPSHOT_MAX_BYTES } = require('../src/main/liveSlots');
+const { createLiveState, onDirRead, bumpSlot, enterSlot, finishSlot, pickChildren, withLive, SNAPSHOT_MAX_BYTES } = require('../src/main/liveSlots');
 
 const D = (name, dir) => ({ name, isDirectory: () => dir });
 
@@ -280,4 +280,100 @@ test('pickChildren: with budget room left it does not trim', () => {
   const out = pickChildren(slots);
   assert.equal(out.length, 100);
   assert.equal(out.some(c => c.state === 'more'), false);
+});
+
+// ── heap order, scanning cap, pending order and the byte budget edge ─────────────────────────────
+const dn = (name, bytes) => ({ name, bytes, state: 'done' });
+
+test('pickChildren: among equal sizes at the cut-off the lower slot index is kept', () => {
+  const out = pickChildren([dn('n0', 5), dn('n1', 5), dn('n2', 9)], 2);
+  assert.deepEqual(out, [
+    { name: 'n2', bytes: 9, state: 'done' },
+    { name: 'n0', bytes: 5, state: 'done' },
+    { name: '', bytes: 5, state: 'more', count: 1 },
+  ]);
+});
+
+test('pickChildren: a later, smaller slot that arrives after a bigger one is still the first one evicted', () => {
+  const out = pickChildren([dn('n0', 5), dn('n1', 3), dn('n2', 4)], 2);
+  assert.deepEqual(out, [
+    { name: 'n0', bytes: 5, state: 'done' },
+    { name: 'n2', bytes: 4, state: 'done' },
+    { name: '', bytes: 3, state: 'more', count: 1 },
+  ]);
+});
+
+test('pickChildren: replacing the worst kept slot sifts the new one down without reading past the heap', () => {
+  const run = (slots, K) => {
+    let out;
+    assert.doesNotThrow(() => { out = pickChildren(slots, K); });
+    return out;
+  };
+  assert.deepEqual(run([dn('n0', 1), dn('n1', 2)], 1), [
+    { name: 'n1', bytes: 2, state: 'done' },
+    { name: '', bytes: 1, state: 'more', count: 1 },
+  ]);
+  assert.deepEqual(run([dn('n0', 1), dn('n1', 2), dn('n2', 3), dn('n3', 10)], 3), [
+    { name: 'n3', bytes: 10, state: 'done' },
+    { name: 'n2', bytes: 3, state: 'done' },
+    { name: 'n1', bytes: 2, state: 'done' },
+    { name: '', bytes: 1, state: 'more', count: 1 },
+  ]);
+});
+
+test('pickChildren: more scanning slots than K keep exactly K of them and sum the rest', () => {
+  const slots = [10, 20, 30, 40, 50].map((b, i) => ({ name: `s${i}`, bytes: b, state: 'scanning' }));
+  assert.deepEqual(pickChildren(slots, 3), [
+    { name: 's0', bytes: 10, state: 'scanning' },
+    { name: 's1', bytes: 20, state: 'scanning' },
+    { name: 's2', bytes: 30, state: 'scanning' },
+    { name: '', bytes: 90, state: 'more', count: 2 },
+  ]);
+});
+
+test('pickChildren: when scanning slots fill K there is no room for finished ones and nothing throws', () => {
+  const slots = [{ name: 's0', bytes: 1, state: 'scanning' }, { name: 's1', bytes: 2, state: 'scanning' }, dn('d', 7)];
+  let out;
+  assert.doesNotThrow(() => { out = pickChildren(slots, 2); });
+  assert.deepEqual(out, [
+    { name: 's0', bytes: 1, state: 'scanning' },
+    { name: 's1', bytes: 2, state: 'scanning' },
+    { name: '', bytes: 7, state: 'more', count: 1 },
+  ]);
+});
+
+test('pickChildren: a finished slot with 0 bytes still ranks before every pending slot, whatever the slot order', () => {
+  const slots = [
+    { name: 'pA', bytes: 0, state: 'pending' }, dn('dB', 0),
+    { name: 'pC', bytes: 0, state: 'pending' }, dn('dD', 0),
+  ];
+  assert.deepEqual(pickChildren(slots, 10).map(c => c.name), ['dB', 'dD', 'pA', 'pC']);
+});
+
+test('pickChildren: a byte budget that fits exactly keeps the child that ends on it', () => {
+  const slots = [dn('a', 30), dn('b', 20), dn('c', 10)];
+  const len = (c) => Buffer.byteLength(JSON.stringify(c)) + 1;
+  const exact = 1 + len(slots[0]) + len(slots[1]);
+  assert.deepEqual(pickChildren(slots, 2000, exact).map(c => c.name), ['a', 'b', '']);
+  assert.deepEqual(pickChildren(slots, 2000, exact - 1).map(c => c.name), ['a', '']);
+});
+
+test('withLive: the budget is the cap minus the empty reply minus 256, to the byte', () => {
+  const slots = [dn('a', 30), dn('b', 20), dn('c', 10)];
+  const live = { liveRoot: '/r', slots };
+  const base = { seq: 1 };
+  const len = (c) => Buffer.byteLength(JSON.stringify(c)) + 1;
+  const emptyLen = Buffer.byteLength(JSON.stringify({ seq: 1, liveRoot: '/r', children: [] }));
+  const budget = 1 + len(slots[0]) + len(slots[1]);
+  const fit = withLive(base, live, emptyLen + 256 + budget);
+  assert.deepEqual(fit, { seq: 1, liveRoot: '/r', children: [slots[0], slots[1], { name: '', bytes: 10, state: 'more', count: 1 }] });
+  const tight = withLive(base, live, emptyLen + 256 + budget - 1);
+  assert.deepEqual(tight.children.map(c => c.name), ['a', '']);
+});
+
+test('withLive: a budget of exactly 0 gives an empty list, not a lone "more" entry', () => {
+  const live = { liveRoot: '/r', slots: [dn('a', 30), dn('b', 20), dn('c', 10)] };
+  const emptyLen = Buffer.byteLength(JSON.stringify({ seq: 1, liveRoot: '/r', children: [] }));
+  assert.deepEqual(withLive({ seq: 1 }, live, emptyLen + 256), { seq: 1, liveRoot: '/r', children: [] });
+  assert.deepEqual(withLive({ seq: 1 }, live, emptyLen + 255), { seq: 1, liveRoot: '/r', children: [] });
 });
