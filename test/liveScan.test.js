@@ -817,6 +817,7 @@ test('live intake: a drawing error does not stop the progress', async () => {
     assert.equal(r, true);
     assert.equal(el.scanCurrentPath.textContent, '/r/first');
     assert.equal(errors.length, 1);
+    assert.equal(errors[0][0], 'Live view update failed:');
     assert.ok(errors[0][1] === boom, 'the error is passed on to the log');
     const next = live([kid('a', 'done', 1), kid('b', 'done', 2), kid('c', 'done', 3)], { currentPath: '/r/second' });
     assert.equal(scan.applySnapshot(poll, next, 1700), true);
@@ -1237,4 +1238,57 @@ test('treemap full view: the container and the breadcrumb are cleared with an em
   }
   assert.ok(recorded.length >= 2, 'control: both were cleared');
   assert.deepEqual(recorded.filter(v => v !== ''), []);
+});
+
+// ── bar chart and pie chart resize rule, final-tree path rule, busy toolbar, error log ─────────
+test('resize: the bar chart and the pie chart redraw only when their chart is visible, current, and a tree exists', () => {
+  liveSetup();
+  observers.length = 0;
+  tm.setupTreemap(); bar.setupBarchart(); pie.setupPiechart();
+  const [, barCb, pieCb] = observers;
+  const sentinel = new FakeEl('div');
+  const redrew = (cb, { view, display, tree }) => {
+    el.treemapContainer.children = [sentinel];
+    el.chartWrap.style.display = display;
+    S.currentView = view;
+    S.tree = tree;
+    cb();
+    return !el.treemapContainer.children.includes(sentinel);
+  };
+  const T = dir('/r', [file('/r/a', 10), file('/r/b', 20)]);
+  S.scanning = false;
+  try {
+    for (const [name, cb, own, other, cls] of [['bar chart', barCb, 'barchart', 'piechart', 'bc-wrap'], ['pie chart', pieCb, 'piechart', 'barchart', 'pc-wrap']]) {
+      assert.equal(redrew(cb, { view: own, display: 'flex', tree: T }), true, name + ': control, everything true redraws');
+      assert.equal(walk(el.treemapContainer, hasCls(cls)).length, 1, name + ': the chart is drawn');
+      assert.equal(redrew(cb, { view: own, display: 'none', tree: T }), false, name + ': hidden chart area');
+      assert.equal(redrew(cb, { view: 'treemap', display: 'flex', tree: T }), false, name + ': another view');
+      assert.equal(redrew(cb, { view: other, display: 'flex', tree: T }), false, name + ': the other chart view');
+      assert.equal(redrew(cb, { view: other, display: 'none', tree: T }), false, name + ': neither');
+      assert.equal(redrew(cb, { view: own, display: 'flex', tree: null }), false, name + ': no tree');
+    }
+  } finally {
+    S.tree = null; S.currentView = 'treemap'; S.scanning = true;
+  }
+});
+
+test('liveViewPath: a finished tree whose root has no children list gives null and does not throw', () => {
+  for (const children of [null, undefined]) {
+    let r;
+    assert.doesNotThrow(() => {
+      r = liveView.liveViewPath({ snapshotLiveRoot: undefined, tree: { path: '/r', isDir: false, children }, partial: false, rootPath: '/r' });
+    });
+    assert.equal(r, null);
+  }
+});
+
+test('setToolbarBusy: switching busy off for buttons that never were busy leaves their titles alone', () => {
+  freshEls();
+  S.tree = SOME_TREE(); S.rootPath = '/r'; S.stopping = false;
+  try {
+    scan.setToolbarBusy(false);
+    VIEW_BTNS.forEach((k, i) => assert.equal(el[k].title, VIEW_TITLES[i], k));
+  } finally {
+    S.tree = null;
+  }
 });
