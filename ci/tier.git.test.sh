@@ -9,9 +9,9 @@ fail=0
 g() { git -C "$work" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false "$@"; }
 
 g init -q -b main
-mkdir -p "$work/src/main" "$work/docs"
+mkdir -p "$work/src/main" "$work/test"
 printf 'console.log("a line long enough for rename detection");\nconsole.log("second line");\nconsole.log("third line");\n' > "$work/src/main/x.js"
-printf 'plain\n' > "$work/docs/readme.md"
+printf 'plain\n' > "$work/README.md"
 g add -A
 g commit -q -m base
 
@@ -24,9 +24,10 @@ check() { # name expected
 branch() { g checkout -q main; g checkout -q -b "$1"; }
 
 branch case-a
-g mv src/main/x.js docs/x.txt
+g mv src/main/x.js test/x.js
 g commit -q -m a
-check "rename out of src/ is HIGH" HIGH
+# with rename detection only test/x.js would show (LIGHT); --no-renames also lists the old src/ path
+check "rename out of src/ (into test/) is HIGH" HIGH
 
 branch case-b
 printf 'x\n' > "$work/src/main/ünï.js"
@@ -35,9 +36,9 @@ g commit -q -m b
 check "non-ASCII name under src/ is HIGH" HIGH
 
 branch case-c
-printf 'changed\n' > "$work/docs/readme.md"
+printf 'changed\n' > "$work/README.md"
 g commit -q -a -m c
-check "control: docs only is LIGHT" LIGHT
+check "control: README.md only is LIGHT" LIGHT
 
 branch case-d
 printf 'x\n' > "$work/src/main/plain.js"
@@ -46,14 +47,14 @@ g commit -q -m d
 check "control: plain src file is HIGH" HIGH
 
 branch case-e
-nl=$'docs/a\nsrc/b.js'
-mkdir -p "$work/docs/a"$'\n'"src"
+nl=$'test/a\nsrc/b.js'
+mkdir -p "$work/test/a"$'\n'"src"
 printf 'x\n' > "$work/$nl"
 g add -A
 g commit -q -m e
 # the control must really contain the newline name (an empty diff would be LIGHT for the wrong reason)
 [ "$(g diff --no-renames --name-only -z main...HEAD | tr -d '\0' | wc -l | tr -d ' ')" = 1 ] || { echo "FAIL case-e setup: newline name not in diff"; fail=1; }
-check "control: newline in a docs/ name stays LIGHT" LIGHT
+check "control: newline in a test/ name stays LIGHT" LIGHT
 
 branch case-f
 printf 'x\n' > "$work/src/q\"uote.js"

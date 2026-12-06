@@ -45,6 +45,9 @@ jobs:
       - name: Path filter test through git
         run: bash ci/tier.git.test.sh
 
+      - name: Signal handling test (smoke.js ends its app on SIGTERM)
+        run: bash ci/smoke.signal.test.sh
+
       - name: Tier of this change
         if: github.event_name == 'pull_request'
         env:
@@ -148,3 +151,11 @@ jobs:
           SMOKE_PAGE_TIMEOUT_MS: '8000'
           SMOKE_CDP_TIMEOUT_MS: '2000'
         run: node ci/smoke.js ci/null-app/fake-cdp.js --expect-fail=cdp-timeout
+
+      - name: Null control, scan never answers (smoke must fail with scan-timeout)
+        env:
+          FAKE_CDP_MODE: scan-stall
+          SMOKE_PAGE_TIMEOUT_MS: '8000'
+          SMOKE_CDP_TIMEOUT_MS: '2000'
+          SMOKE_SCAN_TIMEOUT_MS: '2000'
+        run: node ci/smoke.js ci/null-app/fake-cdp.js --expect-fail=scan-timeout

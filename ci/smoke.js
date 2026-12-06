@@ -241,6 +241,14 @@ async function run(binary, appDir) {
   child.on('exit', () => { exited = true; });
   child.on('error', (e) => { spawnError = e; });
 
+  // The app runs in its own process group. Kill the whole group when smoke.js ends, also when
+  // it is stopped by a signal (SIGKILL on smoke.js itself cannot be caught).
+  const killGroup = () => { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ } };
+  for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
+    process.on(sig, () => { killGroup(); process.exit(128 + os.constants.signals[sig]); });
+  }
+  process.on('exit', killGroup);
+
   try {
     const deadline = Date.now() + PAGE_TIMEOUT_MS;
     let sawPage = false;
@@ -297,8 +305,7 @@ async function run(binary, appDir) {
       conn.close();
     }
   } finally {
-    // The app runs in its own process group; kill the whole group.
-    try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ }
+    killGroup();
     // Temp folders are removed only on CI; locally they are left for the caller.
     if (process.env.CI) {
       try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { /* ignore */ }
