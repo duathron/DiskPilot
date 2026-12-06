@@ -1,0 +1,161 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: test (${{ matrix.node }})
+    runs-on: macos-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [20, 26]
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Install
+        run: npx --yes yarn@1.22.22 install --frozen-lockfile --non-interactive
+
+      - name: Unit tests
+        run: npm test
+
+      - name: Path filter test
+        run: bash ci/tier.test.sh
+
+      - name: Path filter test through git
+        run: bash ci/tier.git.test.sh
+
+      - name: Signal handling test (smoke.js ends its app on SIGTERM)
+        run: bash ci/smoke.signal.test.sh
+
+      - name: Tier of this change
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          {
+            echo '### Tier'
+            echo '```'
+            bash ci/tier.sh "origin/${BASE_REF}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  smoke:
+    name: smoke
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 20
+
+      - name: Install
+        run: npx --yes yarn@1.22.22 install --frozen-lockfile --non-interactive
+
+      - name: Build app (unsigned, unpacked)
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: npx electron-builder --mac dir --publish never
+
+      - name: Smoke test of the built app
+        run: |
+          app=$(find dist -maxdepth 3 -name 'DiskPilot.app' -type d | head -n 1)
+          test -n "$app"
+          echo "app: $app"
+          node ci/smoke.js "$app/Contents/MacOS/DiskPilot"
+
+      - name: Null control, no window (smoke must fail with no-page-target)
+        env:
+          NULL_APP_MODE: none
+        run: |
+          electron_bin=$(node -p "require('electron')")
+          node ci/smoke.js "$electron_bin" ci/null-app --expect-fail=no-page-target
+
+      - name: Null control, wrong title (smoke must fail with title)
+        env:
+          NULL_APP_MODE: title
+          SMOKE_PAGE_TIMEOUT_MS: '15000'
+        run: |
+          electron_bin=$(node -p "require('electron')")
+          node ci/smoke.js "$electron_bin" ci/null-app --expect-fail=title
+
+      - name: Null control, no dt API (smoke must fail with no-dt-scan)
+        env:
+          NULL_APP_MODE: no-dt
+          SMOKE_PAGE_TIMEOUT_MS: '15000'
+        run: |
+          electron_bin=$(node -p "require('electron')")
+          node ci/smoke.js "$electron_bin" ci/null-app --expect-fail=no-dt-scan
+
+      - name: Null control, scan returns an error (smoke must fail with scan-error)
+        env:
+          NULL_APP_MODE: scan-error
+        run: |
+          electron_bin=$(node -p "require('electron')")
+          node ci/smoke.js "$electron_bin" ci/null-app --expect-fail=scan-error
+
+      - name: Null control, wrong title but working scan (smoke must fail with title)
+        env:
+          NULL_APP_MODE: title-dt
+          SMOKE_PAGE_TIMEOUT_MS: '15000'
+        run: |
+          electron_bin=$(node -p "require('electron')")
+          node ci/smoke.js "$electron_bin" ci/null-app --expect-fail=title
+
+      - name: Null control, scan finds nothing (smoke must fail with scan-count)
+        env:
+          NULL_APP_MODE: empty-scan
+        run: |
+          electron_bin=$(node -p "require('electron')")
+          node ci/smoke.js "$electron_bin" ci/null-app --expect-fail=scan-count
+
+      - name: Null control, app exits at start (smoke must fail with app-exited)
+        run: node ci/smoke.js /usr/bin/false --expect-fail=app-exited
+
+      - name: Null control, WebSocket never upgrades (smoke must fail with cdp-timeout)
+        env:
+          FAKE_CDP_MODE: ws-stall
+          SMOKE_PAGE_TIMEOUT_MS: '8000'
+          SMOKE_CDP_TIMEOUT_MS: '2000'
+        run: node ci/smoke.js ci/null-app/fake-cdp.js --expect-fail=cdp-timeout
+
+      - name: Null control, renderer never answers (smoke must fail with cdp-timeout)
+        env:
+          FAKE_CDP_MODE: eval-stall
+          SMOKE_PAGE_TIMEOUT_MS: '8000'
+          SMOKE_CDP_TIMEOUT_MS: '2000'
+        run: node ci/smoke.js ci/null-app/fake-cdp.js --expect-fail=cdp-timeout
+
+      - name: Null control, scan never answers (smoke must fail with scan-timeout)
+        env:
+          FAKE_CDP_MODE: scan-stall
+          SMOKE_PAGE_TIMEOUT_MS: '8000'
+          SMOKE_CDP_TIMEOUT_MS: '2000'
+          SMOKE_SCAN_TIMEOUT_MS: '2000'
+        run: node ci/smoke.js ci/null-app/fake-cdp.js --expect-fail=scan-timeout
