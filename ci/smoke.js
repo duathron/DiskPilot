@@ -8,13 +8,15 @@
  * <app-dir> is passed to the binary as its app argument (for the plain
  * `electron` binary). Prints one line:
  *   SMOKE ok
- *   SMOKE fail reason=<no-page-target|title|no-dt-scan|scan-error|scan-timeout|harness-error>
+ *   SMOKE fail reason=<no-page-target|app-exited|title|no-dt-scan|scan-error|scan-count|scan-timeout|
+ *                      cdp-timeout|harness-error>
  * Exit 0 on ok. With --expect-fail=<reason> exit 0 only when the run failed
  * with exactly that reason.
  *
  * Only Node built-ins (http, net, crypto, child_process, fs, os, path). The
  * WebSocket client is written here because Node 20 has no global WebSocket.
- * Env: SMOKE_PAGE_TIMEOUT_MS (default 60000), SMOKE_SCAN_TIMEOUT_MS (30000).
+ * Env: SMOKE_PAGE_TIMEOUT_MS (default 60000), SMOKE_SCAN_TIMEOUT_MS (30000),
+ *      SMOKE_CDP_TIMEOUT_MS (10000; one WebSocket connect or one evaluate).
  */
 const http = require('http');
 const net = require('net');
@@ -26,6 +28,7 @@ const { spawn } = require('child_process');
 
 const PAGE_TIMEOUT_MS = Number(process.env.SMOKE_PAGE_TIMEOUT_MS) || 60000;
 const SCAN_TIMEOUT_MS = Number(process.env.SMOKE_SCAN_TIMEOUT_MS) || 30000;
+const CDP_TIMEOUT_MS = Number(process.env.SMOKE_CDP_TIMEOUT_MS) || 10000;
 
 class SmokeFail extends Error {
   constructor(reason, detail) {
@@ -192,14 +195,23 @@ function withDeadline(promise, ms, reason) {
   return Promise.race([promise, timer]).finally(() => clearTimeout(t));
 }
 
-async function evaluate(conn, expression, awaitPromise) {
-  const r = await conn.send('Runtime.evaluate', {
+async function evaluate(conn, expression, awaitPromise, ms = CDP_TIMEOUT_MS, reason = 'cdp-timeout') {
+  const r = await withDeadline(conn.send('Runtime.evaluate', {
     expression, returnByValue: true, awaitPromise: !!awaitPromise,
-  });
+  }), ms, reason);
   if (r.exceptionDetails) {
     throw new Error('page exception: ' + (r.exceptionDetails.text || 'unknown'));
   }
   return r.result.value;
+}
+
+// Node count the scan must report for the fixture: the root, every folder and every file.
+function countFixtureNodes(dir) {
+  let n = 1;
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    n += e.isDirectory() ? countFixtureNodes(path.join(dir, e.name)) : 1;
+  }
+  return n;
 }
 
 function makeScanFixture(root) {
@@ -217,6 +229,7 @@ async function run(binary, appDir) {
   const userData = path.join(tmp, 'user-data');
   fs.mkdirSync(userData);
   const fixture = makeScanFixture(tmp);
+  const expectedNodes = countFixtureNodes(fixture);
   const port = await freePort();
 
   const args = [`--remote-debugging-port=${port}`, `--user-data-dir=${userData}`];
@@ -232,6 +245,7 @@ async function run(binary, appDir) {
     const deadline = Date.now() + PAGE_TIMEOUT_MS;
     let sawPage = false;
     let sawTitle = false;
+    let sawCdpTimeout = false;
     let conn = null;
     while (Date.now() < deadline) {
       if (spawnError) throw spawnError;
@@ -245,14 +259,16 @@ async function run(binary, appDir) {
         for (const page of pages) {
           let c = null;
           try {
-            c = await wsConnect(page.webSocketDebuggerUrl);
+            c = await withDeadline(wsConnect(page.webSocketDebuggerUrl), CDP_TIMEOUT_MS, 'cdp-timeout');
             const state = JSON.parse(await evaluate(
               c, 'JSON.stringify({ title: document.title, scan: typeof (window.dt && window.dt.scan) })'));
             if (state.title === 'DiskPilot') {
               sawTitle = true;
               if (state.scan === 'function') { conn = c; break; }
             }
-          } catch { /* page still loading */ }
+          } catch (e) {
+            if (e instanceof SmokeFail) sawCdpTimeout = true; // else: page still loading
+          }
           if (!conn && c) c.close();
         }
         if (conn) break;
@@ -260,16 +276,19 @@ async function run(binary, appDir) {
       await sleep(500);
     }
     if (!conn) {
-      if (!sawPage) throw new SmokeFail('no-page-target');
+      if (!sawPage) throw new SmokeFail(exited ? 'app-exited' : 'no-page-target');
+      if (!sawTitle && sawCdpTimeout) throw new SmokeFail('cdp-timeout');
       throw new SmokeFail(sawTitle ? 'no-dt-scan' : 'title');
     }
 
     try {
-      const result = await withDeadline(
-        evaluate(conn, `window.dt.scan(${JSON.stringify(fixture)})`, true),
-        SCAN_TIMEOUT_MS, 'scan-timeout');
+      const result = await evaluate(
+        conn, `window.dt.scan(${JSON.stringify(fixture)})`, true, SCAN_TIMEOUT_MS, 'scan-timeout');
       if (!result || result.error || result.ok !== true) {
         throw new SmokeFail('scan-error', JSON.stringify(result));
+      }
+      if (result.nodeCount !== expectedNodes) {
+        throw new SmokeFail('scan-count', `nodeCount ${result.nodeCount}, expected ${expectedNodes}`);
       }
     } catch (e) {
       if (e instanceof SmokeFail) throw e;

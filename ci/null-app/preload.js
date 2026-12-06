@@ -1,6 +1,7 @@
 'use strict';
-const { contextBridge } = require('electron');
+const { contextBridge, ipcRenderer } = require('electron');
 
+// The main process answers according to NULL_APP_MODE (see main.js).
 contextBridge.exposeInMainWorld('dt', {
-  scan: async () => ({ ok: false, error: 'null app' }),
+  scan: (dir) => ipcRenderer.invoke('null-scan', dir),
 });
