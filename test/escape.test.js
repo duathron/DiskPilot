@@ -465,3 +465,7 @@ test('CSP: script-src has no unsafe-inline, style-src keeps it, no inline script
   assert.equal((page.match(/<script\b[^>]*>/gi) || []).filter(t => !/\ssrc=/.test(t)).length, 0);
   assert.equal(/\son[a-z]+\s*=/i.test(page.replace(/<!--[\s\S]*?-->/g, '')), false);
 });
+
+test('red probe: branch protection must block this PR', () => {
+  assert.fail('red probe');
+});
