@@ -1,4 +1,5 @@
 import { S, findNode } from './state.js';
+import { panelTitle } from './toolIcons.js';
 import { el } from './elements.js';
 import { fmt, fmtDate } from './format.js';
 import { walkFiles } from './treewalk.js';
@@ -60,7 +61,7 @@ export async function renderDuplicatesPanel() {
   if (!S.tree) {
     el.featurePanel.innerHTML = `
       <div class="panel-header">
-        <div class="panel-header-title">🔍 Duplicate File Finder</div>
+        ${panelTitle('duplicates', 'Duplicate File Finder')}
       </div>
       <div class="panel-body">
         <div class="panel-card" style="padding: 24px; text-align: center;">
@@ -74,7 +75,7 @@ export async function renderDuplicatesPanel() {
   el.featurePanel.innerHTML = `
     <div class="panel-header">
       <div>
-        <div class="panel-header-title">🔍 Duplicate File Finder</div>
+        ${panelTitle('duplicates', 'Duplicate File Finder')}
         <div class="panel-header-subtitle">Find exact duplicate files taking up unnecessary space</div>
         ${S.partial ? `<div class="panel-header-subtitle partial-note" id="dup-partial-note">${escapeHtml(PARTIAL_DUP_TEXT)}</div>` : ''}
       </div>
